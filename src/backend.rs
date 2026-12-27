@@ -433,9 +433,20 @@ fn pairing_message(e: &Error) -> String {
 
 /// Attend que la personne clique sur « Réessayer » ou « Associer à nouveau ».
 /// `None` : l'interface est fermée.
-/// Attend « Réessayer » ou « Dissocier » (`Some(oublier)`), ou la fin de `delay`
-/// (`Some(false)`). Un envoi demandé entre-temps est rendu à l'interface.
-async fn wait_retry(rx: &mut UnboundedReceiver<Cmd>, delay: Option<std::time::Duration>) -> Option<bool> {
+/// Fin de l'attente de `wait_retry`.
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    /// Bouton « Réessayer » ou « Se connecter ».
+    Asked,
+    /// Oublier la session.
+    Forget,
+    /// Fin du délai, ou sortie de veille.
+    Auto,
+}
+
+/// Attend un bouton, ou la fin de `delay` ; une sortie de veille n'y met fin que s'il y a un
+/// délai. Un envoi demandé entre-temps est rendu à l'interface.
+async fn wait_retry(rx: &mut UnboundedReceiver<Cmd>, delay: Option<std::time::Duration>) -> Option<Wait> {
     let sleep = async {
         match delay {
             Some(d) => tokio::time::sleep(d).await,
@@ -445,18 +456,18 @@ async fn wait_retry(rx: &mut UnboundedReceiver<Cmd>, delay: Option<std::time::Du
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            _ = &mut sleep => return Some(false),
+            _ = &mut sleep => return Some(Wait::Auto),
             c = rx.recv() => match c {
                 None => return None,
-                Some(Cmd::Retry { forget }) => return Some(forget),
-                Some(Cmd::Pair) => return Some(false),
+                Some(Cmd::Retry { forget }) => return Some(if forget { Wait::Forget } else { Wait::Asked }),
+                Some(Cmd::Pair) => return Some(Wait::Asked),
                 // Le réseau revient quelques secondes après Windows.
                 Some(Cmd::Wake) if delay.is_some() => {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    return Some(false);
+                    return Some(Wait::Auto);
                 }
                 // Pas connecté : dissocier revient à oublier la session.
-                Some(Cmd::Unpair) => return Some(true),
+                Some(Cmd::Unpair) => return Some(Wait::Forget),
                 Some(Cmd::Send { tmp_id, .. } | Cmd::SendFile { tmp_id, .. }) => {
                     ui::post(move |s| {
                         s.send_failed(&tmp_id, crate::i18n::tr("Not connected to the phone: message not sent."), true)
@@ -529,8 +540,15 @@ fn adopt_login(login: login::Login, config: &mut Config) {
     }
 }
 
+/// Attente avant chaque nouvel essai du renouvellement caché, s'il échoue sans que Google
+/// demande de se connecter : Wi-Fi pas encore revenu, veille au milieu de l'essai…
+const RENEW_DELAYS: [u64; 5] = [5, 15, 30, 60, 120];
+/// Après ces essais, la connexion est proposée ; une sortie de veille (ou ce délai) relance
+/// quand même un essai.
+const RENEW_LATER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// Cookies refusés pour la `attempt`-ième fois de suite. 1 : renouvellement sans rien
-/// demander, sinon reconnexion au compte. 2 : reconnexion, d'un profil vidé. 3 : nouvelle
+/// demander, essayé plusieurs fois, sinon reconnexion au compte. 2 : reconnexion, d'un profil vidé. 3 : nouvelle
 /// association. Faux : l'interface est fermée.
 async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, config: &mut Config, attempt: u32) -> bool {
     if attempt > 2 {
@@ -539,14 +557,26 @@ async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, config: &mut Config, att
         return true;
     }
     ui::post(|s| s.show_state("connecting", crate::i18n::tr("Renewing the Google sign-in…")));
+    // Un renouvellement caché peut encore réussir plus tard.
+    let mut later = None;
     if attempt == 1 {
-        match login::google_renew().await {
-            Ok(l) => {
-                log_session("sign-in renewed");
-                adopt_login(l, config);
+        let mut delays = RENEW_DELAYS.iter();
+        loop {
+            if renew_quietly(config, &mut later).await {
                 return true;
             }
-            Err(e) => log_session(&format!("sign-in not renewed: {e}")),
+            if later.is_none() {
+                break;
+            }
+            let Some(secs) = delays.next() else { break };
+            match wait_retry(rx, Some(std::time::Duration::from_secs(*secs))).await {
+                None => return false,
+                Some(Wait::Forget) => {
+                    forget_all().await;
+                    return true;
+                }
+                Some(_) => {}
+            }
         }
     } else {
         let _ = tokio::task::spawn_blocking(login::forget_profile).await;
@@ -555,13 +585,20 @@ async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, config: &mut Config, att
     loop {
         let text = std::mem::take(&mut error);
         ui::post(move |s| s.show_state("signin", &text));
-        match wait_retry(rx, None).await {
+        match wait_retry(rx, later).await {
             None => return false,
-            Some(true) => {
+            Some(Wait::Forget) => {
                 forget_all().await;
                 return true;
             }
-            Some(false) => {}
+            Some(Wait::Auto) => {
+                ui::post(|s| s.show_state("connecting", crate::i18n::tr("Renewing the Google sign-in…")));
+                if renew_quietly(config, &mut later).await {
+                    return true;
+                }
+                continue;
+            }
+            Some(Wait::Asked) => {}
         }
         ui::post(|s| {
             s.show_state(
@@ -576,6 +613,23 @@ async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, config: &mut Config, att
                 return true;
             }
             Err(e) => error = e,
+        }
+    }
+}
+
+/// Un essai de renouvellement caché. En cas d'échec, `later` dit s'il vaut la peine de
+/// réessayer.
+async fn renew_quietly(config: &mut Config, later: &mut Option<std::time::Duration>) -> bool {
+    match login::google_renew().await {
+        Ok(l) => {
+            log_session("sign-in renewed");
+            adopt_login(l, config);
+            true
+        }
+        Err(e) => {
+            log_session(&format!("sign-in not renewed: {e}"));
+            *later = (e != login::RenewError::SignIn).then_some(RENEW_LATER);
+            false
         }
     }
 }
@@ -654,8 +708,8 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
                 ui::post(move |s| s.show_state("error", &msg));
                 match wait_retry(&mut rx, Some(delay)).await {
                     None => return,
-                    Some(forget) => {
-                        if forget {
+                    Some(end) => {
+                        if end == Wait::Forget {
                             forget_all().await;
                         }
                         continue;

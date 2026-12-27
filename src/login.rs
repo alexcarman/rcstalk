@@ -31,6 +31,49 @@ const RENEW_SETTLE: Duration = Duration::from_secs(6);
 /// Arrêt sur une autre page (connexion demandée) au-delà de ce délai : abandon.
 const RENEW_STUCK: Duration = Duration::from_secs(12);
 const RENEW_MAX: Duration = Duration::from_secs(45);
+/// Code de sortie : page Google non chargée (réseau absent, veille). À réessayer.
+const EXIT_NOT_LOADED: i32 = 4;
+
+/// Pourquoi les cookies n'ont pas été renouvelés.
+#[derive(Debug, PartialEq)]
+pub enum RenewError {
+    /// Google demande vraiment de se connecter : réessayer n'y changerait rien.
+    SignIn,
+    /// Réseau absent ou lent, PC mis en veille pendant l'essai… : à réessayer.
+    Failed(String),
+}
+
+impl std::fmt::Display for RenewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::SignIn => f.write_str("Google asks to sign in"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Où en est le renouvellement caché.
+#[derive(Debug, PartialEq)]
+enum RenewStep {
+    Wait,
+    ReadCookies,
+    SignIn,
+    NotLoaded,
+}
+
+/// `loaded` : temps écoulé depuis la fin du chargement. `host` : site réellement affiché, lu
+/// dans la page. L'adresse demandée ne suffit pas : une page d'erreur du navigateur la garde,
+/// et passerait pour une demande de connexion, ou pour Messages avec les anciens cookies.
+fn renew_step(loaded: Option<Duration>, host: Option<&str>, started: Duration) -> RenewStep {
+    match (loaded, host) {
+        (Some(t), Some("messages.google.com")) if t >= RENEW_SETTLE => RenewStep::ReadCookies,
+        (Some(_), Some("messages.google.com")) => RenewStep::Wait,
+        (Some(t), Some("accounts.google.com")) if t > RENEW_STUCK => RenewStep::SignIn,
+        (Some(t), _) if t > RENEW_STUCK => RenewStep::NotLoaded,
+        _ if started > RENEW_MAX => RenewStep::NotLoaded,
+        _ => RenewStep::Wait,
+    }
+}
 
 /// On part de la page Messages : c'est elle qui envoie vers la connexion Google et qui,
 /// au retour, pose le cookie OSID dont l'association a besoin.
@@ -108,7 +151,8 @@ pub fn forget_profile() {
 }
 
 /// Côté fils : ouvre la fenêtre (cachée si `renew`), attend les cookies, les écrit, quitte.
-/// Codes de sortie : 0 réussi, 1 fenêtre fermée, 2 WebView2 absent, 3 connexion à refaire.
+/// Codes de sortie : 0 réussi, 1 fenêtre fermée, 2 WebView2 absent, 3 connexion à refaire,
+/// 4 page non chargée (renouvellement).
 pub fn run_window(renew: bool) -> ! {
     use tao::event::{Event, StartCause, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoop};
@@ -125,15 +169,20 @@ pub fn run_window(renew: bool) -> ! {
         .unwrap_or_else(|_| std::process::exit(2));
     let botguard: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let bg_slot = botguard.clone();
-    // Dernière page entièrement chargée, et quand.
-    let loaded: Arc<Mutex<Option<(Instant, String)>>> = Arc::new(Mutex::new(None));
+    // Fin du chargement de la page affichée, et site qu'elle dit être (renouvellement).
+    let loaded: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let loaded_slot = loaded.clone();
+    let host: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let host_slot = host.clone();
     let mut context = wry::WebContext::new(profile_dir());
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(if renew { RENEW_START } else { START })
-        .with_on_page_load_handler(move |event, url| {
+        .with_on_page_load_handler(move |event, _| {
             if let Ok(mut g) = loaded_slot.lock() {
-                *g = matches!(event, wry::PageLoadEvent::Finished).then(|| (Instant::now(), url));
+                *g = matches!(event, wry::PageLoadEvent::Finished).then(Instant::now);
+            }
+            if let Ok(mut g) = host_slot.lock() {
+                *g = None;
             }
         })
         .with_ipc_handler(move |req| {
@@ -178,23 +227,29 @@ pub fn run_window(renew: bool) -> ! {
                     });
                 }
                 if renew {
-                    let page = loaded.lock().ok().and_then(|g| g.clone());
-                    let cookies = match page {
-                        Some((at, url)) if url.starts_with("https://messages.google.com/") => {
-                            if at.elapsed() < RENEW_SETTLE {
-                                return;
-                            }
-                            read_cookies(view).filter(|m| m.contains_key("OSID") && m.contains_key("SAPISID"))
+                    let slot = host.clone();
+                    let _ = view.evaluate_script_with_callback("location.hostname", move |r| {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = serde_json::from_str::<String>(&r).ok();
                         }
-                        Some((at, _)) if at.elapsed() > RENEW_STUCK => None,
-                        _ if started_at.elapsed() > RENEW_MAX => None,
-                        _ => return,
+                    });
+                    let since_loaded = loaded.lock().ok().and_then(|g| *g).map(|at| at.elapsed());
+                    let shown = host.lock().ok().and_then(|g| g.clone());
+                    let code = match renew_step(since_loaded, shown.as_deref(), started_at.elapsed()) {
+                        RenewStep::Wait => return,
+                        RenewStep::NotLoaded => EXIT_NOT_LOADED,
+                        RenewStep::SignIn => 3,
+                        RenewStep::ReadCookies => {
+                            let cookies = read_cookies(view)
+                                .filter(|m| m.contains_key("OSID") && m.contains_key("SAPISID"));
+                            if let Some(cookies) = cookies {
+                                let identity = identity.lock().ok().and_then(|g| g.clone());
+                                finish(&mut webview, Ok(Login { cookies, identity, botguard: None }));
+                            }
+                            3
+                        }
                     };
-                    if let Some(cookies) = cookies {
-                        let identity = identity.lock().ok().and_then(|g| g.clone());
-                        finish(&mut webview, Some(Login { cookies, identity, botguard: None }));
-                    }
-                    finish(&mut webview, None);
+                    finish(&mut webview, Err(code));
                 }
                 // 1. Attendre la connexion (cookies, dont OSID).
                 if cookies_ready.is_none() {
@@ -222,7 +277,7 @@ pub fn run_window(renew: bool) -> ! {
                         botguard: token,
                     };
                     window.set_visible(false);
-                    finish(&mut webview, Some(login));
+                    finish(&mut webview, Ok(login));
                 }
             }
             Event::WindowEvent {
@@ -245,10 +300,10 @@ fn read_cookies(view: &wry::WebView) -> Option<BTreeMap<String, String>> {
     map.contains_key("SID").then_some(map)
 }
 
-/// Fin du fils : écrit le résultat, puis ferme le navigateur et lui laisse le temps
+/// Fin du fils : écrit le résultat (ou rend le code de sortie de l'échec), puis ferme le navigateur et lui laisse le temps
 /// d'enregistrer son profil (un arrêt brutal perdrait les derniers cookies).
-fn finish(webview: &mut Option<wry::WebView>, login: Option<Login>) -> ! {
-    if let Some(l) = &login {
+fn finish(webview: &mut Option<wry::WebView>, login: Result<Login, i32>) -> ! {
+    if let Ok(l) = &login {
         let json = serde_json::to_string(l).unwrap_or_default();
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(json.as_bytes());
@@ -256,12 +311,13 @@ fn finish(webview: &mut Option<wry::WebView>, login: Option<Login>) -> ! {
     }
     drop(webview.take());
     std::thread::sleep(Duration::from_secs(2));
-    std::process::exit(if login.is_some() { 0 } else { 3 })
+    std::process::exit(login.err().unwrap_or(0))
 }
 
-/// Cookies renouvelés sans rien demander. Erreur : il faut se reconnecter à la main.
-pub async fn google_renew() -> Result<Login, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+/// Cookies renouvelés sans rien demander.
+pub async fn google_renew() -> Result<Login, RenewError> {
+    let failed = |e: std::io::Error| RenewError::Failed(e.to_string());
+    let exe = std::env::current_exe().map_err(failed)?;
     let child = tokio::process::Command::new(exe)
         .arg(ARG_RENEW)
         .stdin(Stdio::null())
@@ -271,12 +327,13 @@ pub async fn google_renew() -> Result<Login, String> {
         .output();
     let out = tokio::time::timeout(RENEW_MAX + Duration::from_secs(20), child)
         .await
-        .map_err(|_| "timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| RenewError::Failed("timed out".into()))?
+        .map_err(failed)?;
     match out.status.code() {
-        Some(0) => serde_json::from_slice(&out.stdout).map_err(|_| "unreadable response".into()),
-        Some(3) => Err("Google asks to sign in".into()),
-        c => Err(format!("exit code {c:?}")),
+        Some(0) => serde_json::from_slice(&out.stdout).map_err(|_| RenewError::Failed("unreadable response".into())),
+        Some(3) => Err(RenewError::SignIn),
+        Some(EXIT_NOT_LOADED) => Err(RenewError::Failed("Google page not loaded".into())),
+        c => Err(RenewError::Failed(format!("exit code {c:?}"))),
     }
 }
 
@@ -299,4 +356,27 @@ pub async fn google_login() -> Result<Login, String> {
     }
     serde_json::from_slice(&out.stdout)
         .map_err(|_| crate::i18n::tr("unreadable response from the sign-in window.").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn etapes_du_renouvellement() {
+        let s = Duration::from_secs;
+        let messages = Some("messages.google.com");
+        let accounts = Some("accounts.google.com");
+        // Page d'erreur du navigateur (réseau absent) : jamais une demande de connexion.
+        assert_eq!(renew_step(Some(s(13)), Some("chromewebdata"), s(14)), RenewStep::NotLoaded);
+        assert_eq!(renew_step(Some(s(13)), None, s(14)), RenewStep::NotLoaded);
+        assert_eq!(renew_step(Some(s(13)), accounts, s(14)), RenewStep::SignIn);
+        // Passage normal par la connexion Google, puis Messages.
+        assert_eq!(renew_step(Some(s(2)), accounts, s(3)), RenewStep::Wait);
+        assert_eq!(renew_step(Some(s(2)), messages, s(5)), RenewStep::Wait);
+        assert_eq!(renew_step(Some(s(6)), messages, s(9)), RenewStep::ReadCookies);
+        // Chargement sans fin, ou PC mis en veille pendant l'essai.
+        assert_eq!(renew_step(None, None, s(30)), RenewStep::Wait);
+        assert_eq!(renew_step(None, None, s(3600)), RenewStep::NotLoaded);
+    }
 }

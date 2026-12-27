@@ -157,6 +157,17 @@ rcstalk --demo [--dark] [--no-taskbar] [--shots <folder>]
 
 ## Changelog
 
+### 0.1.36 (2026-12-27)
+
+**Fixed**
+
+- RCSTalk could ask to sign in to Google again after a laptop had been asleep. Renewing the sign-in in the background
+  was tried only once, and gave up if the Wi-Fi was not back yet or if the PC went to sleep meanwhile. It is now tried
+  several times, and again when the PC wakes up. You are asked to sign in only if Google requires it or if every
+  attempt fails.
+- A Google page that failed to load is no longer mistaken for a sign-in request or a successful renewal.
+  `session.log` now tells these cases apart.
+
 ### 0.1.35 (2026-12-25)
 
 **Added**
