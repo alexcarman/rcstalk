@@ -656,6 +656,10 @@ pub struct State {
     /// Messages envoyés d'ici que le téléphone n'a pas encore renvoyés, ou pas partis. Ils
     /// survivent à la fermeture de leur conversation.
     outbox: Vec<Outgoing>,
+    /// Échecs d'envoi que leur alerte n'a pas encore dits (voir `tell_unsent`).
+    unsent: Vec<(Conversation, String)>,
+    /// Celui que dit l'alerte à l'écran : remplacée par une autre, elle reviendra.
+    alert_unsent: Option<(Conversation, String)>,
     /// Ce qui ne va pas dans la connexion (vide : rien), montré en bas de la liste et de chaque
     /// fenêtre de conversation.
     link: String,
@@ -1038,6 +1042,8 @@ pub fn init(main: &MainWindow, cmd: UnboundedSender<Cmd>, settings: Settings, up
             typing: HashMap::new(),
             chats: HashMap::new(),
             outbox: Vec::new(),
+            unsent: Vec::new(),
+            alert_unsent: None,
             link: String::new(),
             footer: String::new(),
             ask: None,
@@ -1319,6 +1325,8 @@ impl State {
         }
         self.chats.clear();
         self.outbox.clear();
+        self.unsent.clear();
+        self.alert_unsent = None;
         self.tidy_answered(false);
         self.hide_note();
         self.inline = None;
@@ -2253,28 +2261,61 @@ impl State {
         }
     }
 
-    /// Message pas parti : sa bulle le dit, avec « Réessayer » et « Modifier ». La conversation
-    /// se montre si elle était fermée. `refused` : refusé pour de bon, et non sans réponse.
+    /// Message pas parti : sa bulle le dit, avec « Réessayer » et « Modifier ». Si la personne ne
+    /// l'a pas sous les yeux, une alerte la prévient ; aucune fenêtre ne s'ouvre ni ne change de
+    /// conversation d'office : la suite de sa frappe partirait à quelqu'un d'autre. `refused` :
+    /// refusé pour de bon, et non sans réponse.
     pub fn send_failed(&mut self, tmp_id: &str, error: &str, refused: bool) {
         // (Absent : le message est finalement arrivé.)
         let Some(o) = self.outbox.iter_mut().find(|o| o.tmp_id == tmp_id) else { return };
         o.failed = Some(error.to_string());
         o.refused = refused;
         let conv = o.conv.clone();
-        let id = conv.id.clone();
-        if self.chats.contains_key(&id) {
-            self.show_outbox(&id);
-        } else {
-            self.open_conv(conv);
+        self.show_outbox(&conv.id);
+        if let Some(chat) = self.chats.get(&conv.id) {
+            follow_later(chat, &self.main);
+            if chat.looked_at(&self.main) {
+                return;
+            }
         }
-        let Some(chat) = self.chats.get(&id) else {
-            self.set_footer(error);
+        // (Une note « Annuler » en cours garde sa place.)
+        if self.undo.is_none() {
+            self.show_note(&crate::i18n::trf("Message to {} not sent", &[&conv.name]), None);
+        }
+        match self.chats.get(&conv.id).map(|c| &c.view) {
+            Some(View::Window(w)) if w.window().is_visible() => win::flash(w.window()),
+            _ if self.main.window().is_visible() => win::flash(self.main.window()),
+            _ => {}
+        }
+        self.unsent.retain(|(c, _)| c.id != conv.id);
+        self.unsent.push((conv, error.to_string()));
+        self.tell_unsent();
+    }
+
+    /// Alerte du plus ancien échec d'envoi pas encore dit, si aucune autre n'est à l'écran (sinon à
+    /// sa fermeture). Même en « Ne pas déranger » : c'est la suite d'un geste de la personne.
+    /// Cliquer l'alerte ouvre la conversation, où attend la bulle.
+    fn tell_unsent(&mut self) {
+        if self.alert.as_ref().is_some_and(|a| a.window().is_visible()) {
             return;
-        };
-        follow_later(chat, &self.main);
-        match &chat.view {
-            View::Window(w) => show_window(w),
-            View::Main => self.show_main(),
+        }
+        while !self.unsent.is_empty() {
+            let (conv, error) = self.unsent.remove(0);
+            // Réessayé, modifié, arrivé ou vu entre-temps.
+            if !self.outbox.iter().any(|o| o.conv.id == conv.id && o.failed.is_some())
+                || self.chats.get(&conv.id).is_some_and(|c| c.looked_at(&self.main))
+            {
+                continue;
+            }
+            let id = Some(conv.id.clone());
+            if self.settings.hide_notification_content {
+                self.show_alert(id, "RCSTalk", crate::i18n::tr("Message not sent"), false, "");
+            } else {
+                let title = crate::i18n::trf("Message to {} not sent", &[&conv.name]);
+                self.show_alert(id, &title, &error, false, "");
+            }
+            self.alert_unsent = Some((conv, error));
+            return;
         }
     }
 
@@ -3264,8 +3305,15 @@ impl State {
 
     fn show_alert(&mut self, conv_id: Option<String>, name: &str, text: &str, can_reply: bool, code: &str) {
         if let Some(a) = &self.alert {
-            if a.window().is_visible() && self.alert_conv != conv_id && !a.get_draft().is_empty() {
+            // Réponse commencée, ou sur le point de l'être (champ cliqué, encore vide) : si l'alerte
+            // changeait de conversation, la réponse partirait à quelqu'un d'autre.
+            let answering = !a.get_draft().is_empty() || win::is_foreground(a.window());
+            if a.window().is_visible() && self.alert_conv != conv_id && answering {
                 return;
+            }
+            // Un échec d'envoi remplacé avant d'avoir été lu : redit ensuite.
+            if let Some(u) = self.alert_unsent.take() {
+                self.unsent.insert(0, u);
             }
         }
         if self.alert.is_none() {
@@ -3289,7 +3337,8 @@ impl State {
             self.alert = Some(a);
         }
         let Some(a) = self.alert.as_ref().map(|a| a.clone_strong()) else { return };
-        if self.alert_conv != conv_id {
+        // Sans champ de réponse, un texte resté là ne se verrait plus, et bloquerait la suite.
+        if self.alert_conv != conv_id || !can_reply {
             a.set_draft("".into());
         }
         a.set_name(name.into());
@@ -3336,7 +3385,8 @@ impl State {
         slint::Timer::single_shot(Duration::from_millis(700), move || {
             with(|s| {
                 // Une autre alerte a pu arriver entre-temps : celle-là reste.
-                if s.alert_msg.as_deref() == Some(msg_id.as_str()) {
+                let writing = s.alert.as_ref().is_some_and(|a| !a.get_draft().is_empty());
+                if s.alert_msg.as_deref() == Some(msg_id.as_str()) && !writing {
                     s.hide_alert();
                 }
             });
@@ -3371,8 +3421,14 @@ impl State {
     fn hide_alert(&mut self) {
         if let Some(a) = &self.alert {
             let _ = a.hide();
+            // Sinon il reviendrait avec la prochaine alerte de la même conversation.
+            a.set_draft("".into());
         }
+        self.alert_unsent = None;
         self.alert_timer.stop();
+        if !self.unsent.is_empty() {
+            post(|s| s.tell_unsent());
+        }
     }
 
     /// L'alerte se ferme au bout de `delay`, sauf si la souris est dessus, une réponse
@@ -3392,10 +3448,21 @@ impl State {
 
     fn alert_open(&mut self) {
         let conv = self.alert_conv.clone();
+        // Réponse commencée : elle suit dans la conversation.
+        let draft = self.alert.as_ref().map(|a| a.get_draft().to_string()).filter(|t| !t.trim().is_empty());
         self.hide_alert();
         match conv {
             Some(id) if self.chats.contains_key(&id) || self.convs.iter().any(|c| c.id == id) => {
-                self.open_chat(&id)
+                self.open_chat(&id);
+                if draft.is_some() {
+                    self.forward_into(&id, draft);
+                }
+            }
+            // Absente de la liste (archivée entre-temps…), avec un message pas parti.
+            Some(id) if self.outbox.iter().any(|o| o.conv.id == id) => {
+                if let Some(c) = self.outbox.iter().find(|o| o.conv.id == id).map(|o| o.conv.clone()) {
+                    self.open_conv(c);
+                }
             }
             _ => self.show_main(),
         }

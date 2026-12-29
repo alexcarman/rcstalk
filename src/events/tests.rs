@@ -901,6 +901,17 @@ const OTHERS: &[(&str, &str, &str)] = &[
     ("2026-12-25 10:00", "Votre RDV du 28/12 à 14h est avancé à 10h", ""),
     ("2026-12-25 10:00", "", ""),
     ("2026-12-25 10:00", "RDV 26/", ""),
+    // Nombre qui n'est pas une heure (relecture du 29/12/2026).
+    ("2026-12-29 12:00", "Votre réservation est confirmée : table pour 2 à 20h le 12/01", "2027-01-12 20:00"),
+    ("2026-12-29 12:00", "Votre réservation est confirmée : table de 2 à 20h le 12/01", "2027-01-12 20:00"),
+    ("2026-12-29 12:00", "Su reserva está confirmada: mesa para 2 a las 21:00 el 12/01", "2027-01-12 21:00"),
+    ("2026-12-29 12:00", "Your booking is confirmed: table for 2 at 8pm on January 12", "2027-01-12 20:00"),
+    ("2026-12-29 12:00", "RDV confirmé salle 3 à 14h le 12/01", "2027-01-12 14:00"),
+    ("2026-12-29 12:00", "Votre RDV le 12/01 à 14h 15 rue de la Paix", "2027-01-12 14:00"),
+    ("2026-12-29 12:00", "Votre RDV le 12/01 à 14h 15", "2027-01-12 14:15"),
+    ("2026-12-29 12:00", "RDV confirmé le 12/01 de 14 à 16h", "2027-01-12 14:00 > 16:00"),
+    ("2026-12-29 12:00", "RDV confirmé le 12/01, 14-16h", "2027-01-12 14:00 > 16:00"),
+    ("2026-12-29 12:00", "Your appointment is confirmed on January 12 from 2 to 4pm", "2027-01-12 14:00 > 16:00"),
 ];
 
 fn date(s: &str) -> NaiveDateTime {

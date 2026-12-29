@@ -157,6 +157,25 @@ rcstalk --demo [--dark] [--no-taskbar] [--shots <folder>]
 
 ## Changelog
 
+### 0.1.37 (2026-12-29)
+
+**Fixed**
+
+- Messages could be refused for several minutes, while new ones still came in, each time the Google sign-in expired
+  (`HTTP 401 SESSION_COOKIE_INVALID` under the message). The sign-in is now renewed at the first refusal, and the message
+  is sent by itself afterwards. If that takes more than five minutes, or if you must sign in, it is marked as not sent.
+- The Google sign-in window could close after about 40 seconds, while you were still typing your password.
+- A reply started in the on-screen alert could go to someone else if another message arrived just then. The alert now
+  stays on its conversation as soon as you click in it, and an unfinished reply follows you into the conversation.
+- A message that could not be sent no longer replaces the conversation you are using: an alert tells you, and opens it
+  when clicked.
+- A server that stops answering no longer blocks RCSTalk: every request now has a time limit.
+- The connection to the phone and the list of conversations are asked for again when the first attempt fails, for
+  instance when the PC starts before the network is ready.
+- An update from the phone that cannot be read is no longer lost silently: conversations are read again.
+- "Add to calendar": a number of guests, a room or a street number is no longer taken for the time ("table for 2 at
+  8pm").
+
 ### 0.1.36 (2026-12-27)
 
 **Fixed**

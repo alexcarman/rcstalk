@@ -39,6 +39,9 @@ pub enum Event {
         /// Backlog item.
         old: bool,
     },
+    /// An update from the phone could not be decrypted or decoded, and is lost: ask for the
+    /// conversations and messages again.
+    Unreadable,
     /// Someone types or stopped typing.
     Typing(Typing),
     /// Phone settings (SIMs, RCS…).

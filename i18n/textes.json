@@ -263,5 +263,7 @@
   {"en":"Appointment","fr":"Rendez-vous","es":"Cita"},
   {"en":"Meeting","fr":"Réunion","es":"Reunión"},
   {"en":"Booking","fr":"Réservation","es":"Reserva"},
-  {"en":"No app opens calendar files (.ics). You can choose Google Calendar in Settings.","fr":"Aucune application n'ouvre les fichiers d'agenda (.ics). Vous pouvez choisir Google Agenda dans les Paramètres.","es":"Ninguna aplicación abre los archivos de calendario (.ics). Puede elegir Google Calendar en Configuración."}
+  {"en":"No app opens calendar files (.ics). You can choose Google Calendar in Settings.","fr":"Aucune application n'ouvre les fichiers d'agenda (.ics). Vous pouvez choisir Google Agenda dans les Paramètres.","es":"Ninguna aplicación abre los archivos de calendario (.ics). Puede elegir Google Calendar en Configuración."},
+  {"en":"Message to {} not sent","fr":"Message à {} non envoyé","es":"Mensaje a {} no enviado"},
+  {"en":"Message not sent","fr":"Message non envoyé","es":"Mensaje no enviado"}
 ]

@@ -568,6 +568,8 @@ impl Reader<'_> {
                 && n < 60
                 && !matches!(t.tok.get(b + 1), Some(Tok::Mark('/')))
                 && month(t.word(b + 1)).is_none()
+                // « à 14h 15 rue de la Paix » : le numéro de la rue, pas des minutes.
+                && !(!t.glued(b - 1) && street(t, b, t.tok.len()))
             {
                 m = n;
                 b += 1;
@@ -628,6 +630,25 @@ impl Reader<'_> {
         Some((b, h * 60 + m, sure))
     }
 
+    /// Le nombre sans unité en `i` peut-il être le début d'une plage ? Oui collé à un tiret
+    /// (« 14-16h ») ou annoncé (« de 14 à 16h », « from 2 to 4pm », « entre 14 et 16h »).
+    fn opens_range(&self, i: usize) -> bool {
+        const COUNTED: &[&str] = &["table", "tables", "mesa", "mesas", "groupe", "group", "grupo", "party", "salle", "sala", "room"];
+        let t = self.t;
+        if t.mark(i + 1, '-') && t.glued(i) && t.glued(i + 1) {
+            return true;
+        }
+        let back = |n: usize| i.checked_sub(n).map_or("", |k| t.word(k));
+        let (one, two) = (back(1), back(2));
+        match one {
+            "from" | "entre" | "between" => true,
+            // « de 2 à 4 », mais pas « table de 2 à 20h ».
+            "de" => !COUNTED.contains(&two),
+            "las" | "la" => ["de", "entre", "desde"].contains(&two),
+            _ => false,
+        }
+    }
+
     /// Heures du message ; une plage (« de 14h à 15h30 », « 2-4pm ») n'en fait qu'une.
     fn times(&self, dates: &[DateSpan]) -> Vec<Span<(u32, Option<u32>)>> {
         let t = self.t;
@@ -642,6 +663,8 @@ impl Reader<'_> {
                 // « 14-16h », « de 14 à 16h », « from 2 to 4pm » : l'heure de fin donne l'unité.
                 let (h, len) = t.num(i)?;
                 let j = self.until(i, i + 1)?;
+                // « table pour 2 à 20h », « salle 3 à 14h » : ce nombre-là n'est pas une heure.
+                self.opens_range(i).then_some(())?;
                 (len <= 2 && h < 24 && dates.iter().all(|d| j < d.a || d.b <= j)).then_some(())?;
                 let end = self.time_at(j)?;
                 (h * 60 < end.1).then_some((i + 1, h * 60, false))

@@ -24,6 +24,11 @@ pub(crate) const UPLOAD: &str = "https://instantmessaging-pa.googleapis.com/uplo
 pub(crate) const NET_BUGLE: &str = "Bugle";
 pub(crate) const NET_GDITTO: &str = "GDitto";
 
+/// Longest wait for a short request, reply included, and for the event stream to open.
+/// Without it, a server that accepts the connection and then stays silent blocks the caller
+/// for ever.
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Builds the RPC URL of a service method.
 pub(crate) fn rpc_url(host: &str, service: &str, method: &str) -> String {
     format!("{host}/$rpc/google.internal.communications.instantmessaging.v1.{service}/{method}")
@@ -366,6 +371,7 @@ impl Conn {
             .http
             .post(rpc_url(host, service, method))
             .headers(self.headers(HeaderSet::Rpc, Some(enc.content_type())))
+            .timeout(HTTP_TIMEOUT)
             .body(body);
         let resp = self.send(rb, true).await?;
         let ct = resp
@@ -398,6 +404,7 @@ impl Conn {
             .http
             .post(rpc_url(host, service, method))
             .headers(self.headers(HeaderSet::Rpc, Some(enc.content_type())))
+            .timeout(HTTP_TIMEOUT)
             .body(body);
         let resp = self.send(rb, true).await?;
         let _ = resp.bytes().await;
@@ -417,7 +424,10 @@ impl Conn {
             .post(rpc_url(self.relay_host(), "Messaging", "ReceiveMessages"))
             .headers(self.headers(HeaderSet::Rpc, Some(Encoding::PbLite.content_type())))
             .body(codec::to_pblite_string(&req));
-        self.send(rb, false).await
+        // Not a timeout of the request itself: it would also end the stream.
+        tokio::time::timeout(HTTP_TIMEOUT, self.send(rb, false))
+            .await
+            .map_err(|_| Error::ServerTimeout)?
     }
 
     /// `GET /web/config`.
@@ -425,7 +435,8 @@ impl Conn {
         let rb = self
             .http
             .get(WEB_CONFIG)
-            .headers(self.headers(HeaderSet::Config, None));
+            .headers(self.headers(HeaderSet::Config, None))
+            .timeout(HTTP_TIMEOUT);
         let resp = self.send(rb, true).await?;
         let ct = resp
             .headers()
