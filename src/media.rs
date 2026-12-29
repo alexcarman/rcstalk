@@ -322,6 +322,7 @@ pub fn clipboard_image() -> Option<(usize, usize, Vec<u8>)> {
 }
 
 /// Le presse-papiers contient du texte (prioritaire sur une image copiée avec lui).
+#[cfg(windows)]
 /// Simple question à Windows, sans lire le contenu.
 pub fn clipboard_has_text() -> bool {
     use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
@@ -330,7 +331,15 @@ pub fn clipboard_has_text() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 || IsClipboardFormatAvailable(CF_TEXT) != 0 }
 }
 
-/// Le presse-papiers contient une image (sans la lire).
+/// Le presse-papiers contient du texte, sans lire le contenu (seulement une image : faux).
+#[cfg(not(windows))]
+pub fn clipboard_has_text() -> bool {
+    arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok()).is_some()
+}
+
+/// Le presse-papiers contient une image.
+#[cfg(windows)]
+/// Simple question à Windows, sans la lire.
 pub fn clipboard_has_image() -> bool {
     use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
     const CF_BITMAP: u32 = 2;
@@ -341,6 +350,12 @@ pub fn clipboard_has_image() -> bool {
             || IsClipboardFormatAvailable(CF_DIBV5) != 0
             || IsClipboardFormatAvailable(CF_BITMAP) != 0
     }
+}
+
+/// Le presse-papiers contient une image, sans la lire.
+#[cfg(not(windows))]
+pub fn clipboard_has_image() -> bool {
+    arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_image().ok()).is_some()
 }
 
 /// Libellé d'une pièce jointe qui n'est pas une image : « photo.pdf · 340 Ko »,
@@ -595,20 +610,29 @@ mod tests {
 
     #[test]
     fn copies_effacees() {
-        use std::os::windows::fs::OpenOptionsExt;
         let dir = std::env::temp_dir().join(format!("rcstalk-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sous-dossier")).unwrap();
         for f in ["a.jpg", "b (2).pdf", "ouvert.mp4", "sous-dossier/garde.txt"] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
-        // Verrouillé, comme par un lecteur vidéo : laissé, sans empêcher le reste.
-        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("ouvert.mp4")).unwrap();
-        clear_files(&dir);
-        assert!(!dir.join("a.jpg").exists() && !dir.join("b (2).pdf").exists());
-        assert!(dir.join("ouvert.mp4").exists());
-        drop(open);
-        clear_files(&dir);
-        assert!(!dir.join("ouvert.mp4").exists());
+        #[cfg(windows)]
+        {
+            // Verrouillé, comme par un lecteur vidéo : laissé, sans empêcher le reste.
+            use std::os::windows::fs::OpenOptionsExt;
+            let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("ouvert.mp4")).unwrap();
+            clear_files(&dir);
+            assert!(!dir.join("a.jpg").exists() && !dir.join("b (2).pdf").exists());
+            assert!(dir.join("ouvert.mp4").exists());
+            drop(open);
+            clear_files(&dir);
+            assert!(!dir.join("ouvert.mp4").exists());
+        }
+        #[cfg(not(windows))]
+        {
+            // Sans verrou possible ici : tout part.
+            clear_files(&dir);
+            assert!(!dir.join("a.jpg").exists() && !dir.join("b (2).pdf").exists() && !dir.join("ouvert.mp4").exists());
+        }
         assert!(dir.join("sous-dossier/garde.txt").exists());
         std::fs::remove_dir_all(dir.join("sous-dossier")).unwrap();
         clear_files(&dir);

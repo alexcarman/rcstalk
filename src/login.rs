@@ -352,7 +352,11 @@ pub async fn google_login() -> Result<Login, String> {
     match out.status.code() {
         Some(0) => {}
         Some(1) => return Err(crate::i18n::tr("Google sign-in cancelled.").into()),
-        _ => return Err(crate::i18n::trf("could not open the sign-in window: {}", &[&"WebView2"])),
+        _ => {
+            // Moteur de la fenêtre : WebView2 sur Windows, WebKitGTK sur Linux.
+            let moteur = if cfg!(windows) { "WebView2" } else { "WebKitGTK" };
+            return Err(crate::i18n::trf("could not open the sign-in window: {}", &[&moteur]));
+        }
     }
     serde_json::from_slice(&out.stdout)
         .map_err(|_| crate::i18n::tr("unreadable response from the sign-in window.").into())

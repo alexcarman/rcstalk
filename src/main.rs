@@ -1,5 +1,5 @@
 // RCSTalk : client SMS/RCS de bureau à petites fenêtres.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod backend;
 mod codes;

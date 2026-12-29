@@ -1,6 +1,7 @@
 //! Nouvelles versions : une demande à GitHub après le démarrage, puis une par jour, où seul
-//! le numéro de version est lu. Le bouton « Mettre à jour » télécharge le zip de cette
-//! version, met l'exécutable à la place de celui-ci et relance RCSTalk.
+//! le numéro de version est lu. Le bouton « Mettre à jour » télécharge l'archive publiée
+//! (zip sur Windows, AppImage sur Linux), met l'exécutable à la place de celui-ci et relance
+//! RCSTalk.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,8 @@ const FIRST: Duration = Duration::from_secs(20);
 const EVERY: Duration = Duration::from_secs(24 * 3600);
 /// Après un échec (hors ligne, GitHub indisponible).
 const RETRY: Duration = Duration::from_secs(3600);
-/// Bien au-delà d'un zip de RCSTalk (8 Mo) : au-delà, le téléchargement s'arrête.
+/// Bien au-delà d'une archive de RCSTalk (zip de 8 Mo, AppImage d'une dizaine) : au-delà,
+/// le téléchargement s'arrête.
 const ZIP_MAX: usize = 100 << 20;
 
 /// Argument du lancement qui suit une mise à jour, avant le numéro de l'ancien processus.
@@ -87,17 +89,33 @@ pub fn install(version: &str) {
 }
 
 fn prepare(v: Version) -> Result<(), Box<dyn Error>> {
-    let exe = std::env::current_exe()?;
-    let dir = work_dir().ok_or("no local application data folder")?;
+    let exe = app_path()?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let zip = rt.block_on(download(v))?;
-    unpack(&zip, &dir, &exe)
+    let data = rt.block_on(download(v))?;
+    #[cfg(windows)]
+    {
+        let dir = work_dir().ok_or("no local application data folder")?;
+        unpack(&data, &dir, &exe)?;
+    }
+    #[cfg(not(windows))]
+    {
+        // AppImage : posée telle quelle à côté de l'exécutable, puis rendue exécutable.
+        use std::os::unix::fs::PermissionsExt;
+        let fresh = beside(&exe, NEW);
+        std::fs::write(&fresh, &data)?;
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
 }
 
-/// Le zip publié par `.github/workflows/release.yml`.
+/// L'archive publiée par `.github/workflows/release.yml` : le zip sur Windows (exe à la
+/// racine), l'AppImage sur Linux. Son nom doit matcher celui du workflow.
 fn archive(v: Version) -> String {
     let v = text(v);
-    format!("{RELEASES}/download/v{v}/rcstalk-{v}-windows-x64.zip")
+    #[cfg(windows)]
+    return format!("{RELEASES}/download/v{v}/rcstalk-{v}-windows-x64.zip");
+    #[cfg(not(windows))]
+    return format!("{RELEASES}/download/v{v}/rcstalk-{v}-x86_64.AppImage");
 }
 
 async fn download(v: Version) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -132,6 +150,7 @@ fn work_dir() -> Option<PathBuf> {
 
 /// Le `tar.exe` de Windows (depuis Windows 10 1803) lit les zips et en vérifie les sommes de
 /// contrôle. Lancé dans le dossier de travail, sans fenêtre de console.
+#[cfg(windows)]
 fn tar(dir: &Path) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -143,6 +162,7 @@ fn tar(dir: &Path) -> Command {
 
 /// Extrait l'exécutable du zip dans `dir`, puis le copie à côté de `exe`. Échoue donc ici, avant
 /// tout remplacement, si le zip est abîmé ou si le dossier de RCSTalk est protégé.
+#[cfg(windows)]
 fn unpack(zip: &[u8], dir: &Path, exe: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("update.zip"), zip)?;
@@ -162,6 +182,17 @@ fn beside(exe: &Path, suffix: &str) -> PathBuf {
     p.into()
 }
 
+/// Le fichier à remplacer : l'AppImage elle-même quand l'app tourne dans un AppImage
+/// (la runtime exporte APPIMAGE, sinon current_exe pointerait dans le squashfs en lecture
+/// seule), sinon l'exécutable courant.
+fn app_path() -> std::io::Result<PathBuf> {
+    #[cfg(not(windows))]
+    if let Some(p) = std::env::var_os("APPIMAGE") {
+        return Ok(PathBuf::from(p));
+    }
+    std::env::current_exe()
+}
+
 /// Met la version téléchargée à la place de l'exécutable. Windows laisse renommer un programme
 /// en marche, pas l'effacer : l'ancien l'est au lancement suivant. Un échec le remet en place.
 fn swap(exe: &Path) -> std::io::Result<()> {
@@ -175,7 +206,7 @@ fn swap(exe: &Path) -> std::io::Result<()> {
 /// Remplace l'exécutable et lance la nouvelle version, qui attend la fin de ce processus.
 /// L'appelant n'a plus qu'à quitter.
 pub fn replace_and_start() -> std::io::Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = app_path()?;
     swap(&exe)?;
     let started = Command::new(&exe).arg(ARG).arg(std::process::id().to_string()).spawn();
     started.map(|_| ()).inspect_err(|_| {
@@ -196,7 +227,7 @@ pub fn wait_for_previous() -> bool {
 
 /// Restes d'une mise à jour, finie ou non.
 fn clear_files() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = app_path() {
         let _ = std::fs::remove_file(beside(&exe, OLD));
         let _ = std::fs::remove_file(beside(&exe, NEW));
     }
@@ -276,13 +307,20 @@ mod tests {
         assert_eq!(version_in("https://github.com/guilamu/rcstalk/releases"), None);
         assert_eq!(page("0.1.5").as_deref(), Some("https://github.com/guilamu/rcstalk/releases/tag/v0.1.5"));
         assert_eq!(page("0.1.5?x"), None);
+        #[cfg(windows)]
         assert_eq!(
             archive((0, 1, 25)),
             "https://github.com/guilamu/rcstalk/releases/download/v0.1.25/rcstalk-0.1.25-windows-x64.zip"
         );
+        #[cfg(not(windows))]
+        assert_eq!(
+            archive((0, 1, 25)),
+            "https://github.com/guilamu/rcstalk/releases/download/v0.1.25/rcstalk-0.1.25-x86_64.AppImage"
+        );
     }
 
     /// Du zip reçu à l'exécutable remplacé, avec de faux fichiers.
+    #[cfg(windows)]
     #[test]
     fn remplacement() {
         let dir = std::env::temp_dir().join(format!("rcstalk-test-remplacement-{}", std::process::id()));
@@ -313,6 +351,7 @@ mod tests {
     }
 
     /// Demande réelle à GitHub : `cargo test -- --ignored`.
+    #[cfg(windows)]
     #[tokio::test]
     #[ignore]
     async fn derniere_version_en_ligne() {
