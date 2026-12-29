@@ -229,8 +229,9 @@ pub fn run_window(renew: bool) -> ! {
         // Linux : la poignée X11 de la fenêtre n'existe qu'une fois elle réalisée — tao ne
         // réalise pas une fenêtre cachée, et wry l'exige pour s'incruster. Le mode
         // renouvellement la crée donc affichée, puis on la démappe synchroniquement en X11
-        // (voir [`hide_x11`] plus bas) : elle ne paraît pas à l'écran et la poignée reste
-        // valide (tao la croit affichée).
+        // (voir [`hide_x11`] plus bas) : elle ne reste pas à l'écran — tao la mappe dans
+        // build(), d'où un bref flash au démarrage, inhérent — et la poignée reste valide
+        // (tao la croit affichée).
         builder = builder.with_visible(true);
     }
     #[cfg(not(target_os = "linux"))]
