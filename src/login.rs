@@ -9,6 +9,9 @@
 //! Google ne valent que quelques heures, et seul le navigateur qui les a reçus sait les
 //! renouveler. Le même processus, fenêtre cachée (`--renouveler-google`), en redonne de
 //! frais sans rien demander. « Dissocier » efface ce profil.
+//!
+//! Sous Linux la fenêtre est WebKitGTK : GDK forcé en X11 (la fenêtre tao est X11, sous
+//! XWayland) et boucle GTK pompée — wry l'exige, sinon la fenêtre ne s'ouvre pas.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -150,23 +153,96 @@ pub fn forget_profile() {
     tracing::warn!("profil WebView2 non effacé");
 }
 
+/// Mode renouvellement (Linux) : la fenêtre tao est créée visible — sa poignée X11, déjà
+/// empruntée par wry, n'existe que réalisée — puis démappe synchrone en X11 pour ne pas
+/// paraître à l'écran. Renvoie la connexion et l'identifiant pour que la boucle démappe
+/// de nouveau si la fenêtre revient à l'écran.
+#[cfg(target_os = "linux")]
+struct RenewHide {
+    conn: x11rb::rust_connection::RustConnection,
+    xid: u32,
+}
+
+/// État de carte X11 d'une fenêtre : UNMAPPED, UNVIEWABLE (retirée) ou VIEWABLE.
+#[cfg(target_os = "linux")]
+fn map_state(conn: &x11rb::rust_connection::RustConnection, xid: u32) -> Option<x11rb::protocol::xproto::MapState> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    conn.get_window_attributes(xid)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.map_state)
+}
+
+#[cfg(target_os = "linux")]
+fn hide_x11(window: &tao::window::Window) -> Option<RenewHide> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let xid = match window.window_handle() {
+        Ok(handle) => match handle.as_raw() {
+            RawWindowHandle::Xlib(x) => x.window as u32,
+            _ => return None,
+        },
+        Err(_) => return None,
+    };
+    let Ok((conn, _)) = x11rb::connect(None) else {
+        return None;
+    };
+    // À ce stade la carte demandée par tao (`show_all` à la création) est déjà traitée —
+    // wry a réalisé la fenêtre en s'incruster — donc la démappe fait effet immédiatement.
+    // Si elle était encore en file, la garde de la boucle la démappe dès qu'elle redevient
+    // visible. tao croit la fenêtre affichée ; la poignée empruntée par wry reste valide.
+    let _ = conn.unmap_window(xid);
+    let _ = conn.flush();
+    Some(RenewHide { conn, xid })
+}
+
 /// Côté fils : ouvre la fenêtre (cachée si `renew`), attend les cookies, les écrit, quitte.
 /// Codes de sortie : 0 réussi, 1 fenêtre fermée, 2 WebView2 absent, 3 connexion à refaire,
 /// 4 page non chargée (renouvellement).
 pub fn run_window(renew: bool) -> ! {
-    use tao::event::{Event, StartCause, WindowEvent};
+    use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoop};
     use tao::window::WindowBuilder;
     use wry::WebViewBuilder;
 
     crate::i18n::set_rust(&crate::settings::Settings::load().language);
+
+    #[cfg(target_os = "linux")]
+    {
+        // La fenêtre de connexion est une fenêtre X11 (tao) : GDK doit choisir X11 lui
+        // aussi, sinon il prend Wayland et l'incrustation de wry échoue (sous Wayland :
+        // XWayland, voir Cargo.toml backend-winit-x11).
+        unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+        if gtk::init().is_err() {
+            eprintln!("GTK non initialisé : écran X absent ?");
+            std::process::exit(2);
+        }
+    }
+
     let event_loop = EventLoop::new();
-    let window = WindowBuilder::new()
+    let mut builder = WindowBuilder::new()
         .with_title(crate::i18n::tr("RCSTalk - sign in to Google"))
-        .with_inner_size(tao::dpi::LogicalSize::new(480.0, 680.0))
-        .with_visible(!renew)
+        .with_inner_size(tao::dpi::LogicalSize::new(480.0, 680.0));
+    #[cfg(target_os = "linux")]
+    {
+        // Linux : la poignée X11 de la fenêtre n'existe qu'une fois elle réalisée — tao ne
+        // réalise pas une fenêtre cachée, et wry l'exige pour s'incruster. Le mode
+        // renouvellement la crée donc affichée, puis on la démappe synchroniquement en X11
+        // (voir [`hide_x11`] plus bas) : elle ne paraît pas à l'écran et la poignée reste
+        // valide (tao la croit affichée).
+        builder = builder.with_visible(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder = builder.with_visible(!renew);
+    }
+    let window = builder
         .build(&event_loop)
-        .unwrap_or_else(|_| std::process::exit(2));
+        .unwrap_or_else(|e| {
+            eprintln!("fenêtre de connexion tao : {e}");
+            std::process::exit(2)
+        });
     let botguard: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let bg_slot = botguard.clone();
     // Fin du chargement de la page affichée, et site qu'elle dit être (renouvellement).
@@ -195,9 +271,27 @@ pub fn run_window(renew: bool) -> ! {
             }
         })
         .build(&window)
-        .unwrap_or_else(|_| std::process::exit(2));
+        .unwrap_or_else(|e| {
+            eprintln!("WebView wry : {e}");
+            std::process::exit(2)
+        });
 
     let mut webview = Some(webview);
+    #[cfg(target_os = "linux")]
+    let mut renew_hide: Option<RenewHide> = None;
+    #[cfg(target_os = "linux")]
+    if renew {
+        // Démappe synchrone en X11 : la fenêtre quitte l'écran tout de suite, sans passer
+        // par le canal asynchrone de tao (lent : elle clignote plusieurs secondes). tao la
+        // croit affichée, la poignée X11 déjà empruntée par wry reste valide ; WebKit
+        // continue de charger hors écran.
+        renew_hide = hide_x11(&window);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if renew {
+        // wry affiche la fenêtre en l'incrustant (show_all) : la recacher pour le mode caché.
+        window.set_visible(false);
+    }
     let started_at = Instant::now();
     let period = Duration::from_millis(1500);
     let mut first_seen: Option<Instant> = None;
@@ -208,83 +302,105 @@ pub fn run_window(renew: bool) -> ! {
     // Échéance fixe : les événements de la fenêtre (souris, clavier) ne la repoussent pas.
     let mut next_tick = Instant::now() + period;
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(next_tick);
-        match event {
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
-                next_tick = Instant::now() + period;
-                *control_flow = ControlFlow::WaitUntil(next_tick);
-                let Some(view) = webview.as_ref() else { return };
-                if identity.lock().map(|g| g.is_none()).unwrap_or(false) {
-                    let slot = identity.clone();
-                    let _ = view.evaluate_script_with_callback(IDENTITY_JS, move |r| {
-                        // Le résultat est la chaîne JSON, elle-même encodée en JSON.
-                        let parsed = serde_json::from_str::<String>(&r)
-                            .ok()
-                            .and_then(|s| serde_json::from_str::<Identity>(&s).ok());
-                        if let (Some(id), Ok(mut g)) = (parsed, slot.lock()) {
-                            *g = Some(id);
-                        }
-                    });
-                }
-                if renew {
-                    let slot = host.clone();
-                    let _ = view.evaluate_script_with_callback("location.hostname", move |r| {
-                        if let Ok(mut g) = slot.lock() {
-                            *g = serde_json::from_str::<String>(&r).ok();
-                        }
-                    });
-                    let since_loaded = loaded.lock().ok().and_then(|g| *g).map(|at| at.elapsed());
-                    let shown = host.lock().ok().and_then(|g| g.clone());
-                    let code = match renew_step(since_loaded, shown.as_deref(), started_at.elapsed()) {
-                        RenewStep::Wait => return,
-                        RenewStep::NotLoaded => EXIT_NOT_LOADED,
-                        RenewStep::SignIn => 3,
-                        RenewStep::ReadCookies => {
-                            let cookies = read_cookies(view)
-                                .filter(|m| m.contains_key("OSID") && m.contains_key("SAPISID"));
-                            if let Some(cookies) = cookies {
-                                let identity = identity.lock().ok().and_then(|g| g.clone());
-                                finish(&mut webview, Ok(Login { cookies, identity, botguard: None }));
-                            }
-                            3
-                        }
-                    };
-                    finish(&mut webview, Err(code));
-                }
-                // 1. Attendre la connexion (cookies, dont OSID).
-                if cookies_ready.is_none() {
-                    let Some(map) = read_cookies(view).filter(|m| m.contains_key("SAPISID")) else { return };
-                    let since = *first_seen.get_or_insert_with(Instant::now);
-                    if !(map.contains_key("OSID") || since.elapsed() > OSID_GRACE) {
-                        return;
-                    }
-                    cookies_ready = Some(map);
-                }
-                // 2. Fabriquer le jeton BotGuard dans la page, juste avant de partir.
-                let started = *botguard_started.get_or_insert_with(|| {
-                    let _ = view.evaluate_script(&botguard_script());
-                    Instant::now()
-                });
-                let token = botguard.lock().ok().and_then(|g| g.clone());
-                if token.is_some() || started.elapsed() > BOTGUARD_WAIT {
-                    // Relire les cookies : la page a pu les renouveler entre-temps.
-                    let map = read_cookies(view)
-                        .or_else(|| cookies_ready.clone())
-                        .unwrap_or_default();
-                    let login = Login {
-                        cookies: map,
-                        identity: identity.lock().ok().and_then(|g| g.clone()),
-                        botguard: token,
-                    };
-                    window.set_visible(false);
-                    finish(&mut webview, Ok(login));
-                }
+        #[cfg(target_os = "linux")]
+        {
+            // Boucle GTK : le rendu et le chargement de la page passent par elle. Les
+            // réveils courts ci-dessous la pompent régulièrement.
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
             }
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => std::process::exit(1),
-            _ => {}
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(h) = renew_hide.as_mut() {
+            // Garde : tao et GDK croient la fenêtre affichée ; si elle revient à l'écran
+            // (carte requise de nouveau), on la démappe immédiatement.
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::ConnectionExt as _;
+            if map_state(&h.conn, h.xid) == Some(x11rb::protocol::xproto::MapState::VIEWABLE) {
+                let _ = h.conn.unmap_window(h.xid);
+                let _ = h.conn.flush();
+            }
+        }
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            std::process::exit(1);
+        }
+        let now = Instant::now();
+        if now < next_tick {
+            // Réveil court : la boucle GTK avance, la logique garde son échéance fixe.
+            *control_flow = ControlFlow::WaitUntil(now + Duration::from_millis(100));
+            return;
+        }
+        next_tick = now + period;
+        *control_flow = ControlFlow::WaitUntil(next_tick);
+        let Some(view) = webview.as_ref() else { return };
+        if identity.lock().map(|g| g.is_none()).unwrap_or(false) {
+            let slot = identity.clone();
+            let _ = view.evaluate_script_with_callback(IDENTITY_JS, move |r| {
+                // Le résultat est la chaîne JSON, elle-même encodée en JSON.
+                let parsed = serde_json::from_str::<String>(&r)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Identity>(&s).ok());
+                if let (Some(id), Ok(mut g)) = (parsed, slot.lock()) {
+                    *g = Some(id);
+                }
+            });
+        }
+        if renew {
+            let slot = host.clone();
+            let _ = view.evaluate_script_with_callback("location.hostname", move |r| {
+                if let Ok(mut g) = slot.lock() {
+                    *g = serde_json::from_str::<String>(&r).ok();
+                }
+            });
+            let since_loaded = loaded.lock().ok().and_then(|g| *g).map(|at| at.elapsed());
+            let shown = host.lock().ok().and_then(|g| g.clone());
+            let code = match renew_step(since_loaded, shown.as_deref(), started_at.elapsed()) {
+                RenewStep::Wait => return,
+                RenewStep::NotLoaded => EXIT_NOT_LOADED,
+                RenewStep::SignIn => 3,
+                RenewStep::ReadCookies => {
+                    let cookies = read_cookies(view)
+                        .filter(|m| m.contains_key("OSID") && m.contains_key("SAPISID"));
+                    if let Some(cookies) = cookies {
+                        let identity = identity.lock().ok().and_then(|g| g.clone());
+                        finish(&mut webview, Ok(Login { cookies, identity, botguard: None }));
+                    }
+                    3
+                }
+            };
+            finish(&mut webview, Err(code));
+        }
+        // 1. Attendre la connexion (cookies, dont OSID).
+        if cookies_ready.is_none() {
+            let Some(map) = read_cookies(view).filter(|m| m.contains_key("SAPISID")) else { return };
+            let since = *first_seen.get_or_insert_with(Instant::now);
+            if !(map.contains_key("OSID") || since.elapsed() > OSID_GRACE) {
+                return;
+            }
+            cookies_ready = Some(map);
+        }
+        // 2. Fabriquer le jeton BotGuard dans la page, juste avant de partir.
+        let started = *botguard_started.get_or_insert_with(|| {
+            let _ = view.evaluate_script(&botguard_script());
+            Instant::now()
+        });
+        let token = botguard.lock().ok().and_then(|g| g.clone());
+        if token.is_some() || started.elapsed() > BOTGUARD_WAIT {
+            // Relire les cookies : la page a pu les renouveler entre-temps.
+            let map = read_cookies(view)
+                .or_else(|| cookies_ready.clone())
+                .unwrap_or_default();
+            let login = Login {
+                cookies: map,
+                identity: identity.lock().ok().and_then(|g| g.clone()),
+                botguard: token,
+            };
+            window.set_visible(false);
+            finish(&mut webview, Ok(login));
         }
     })
 }

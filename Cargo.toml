@@ -49,6 +49,8 @@ aes-gcm = "0.10"
 rand = "0.8"
 # Veille / reprise : logind par D-Bus, API bloquante seulement (fil à part, voir src/win/linux.rs).
 zbus = { version = "5.19", default-features = false, features = ["blocking-api", "async-io"] }
+# Fenêtre de connexion : GTK à initialiser et à pomper (voir src/login.rs) ; wry prend la même version.
+gtk = "0.19"
 
 [build-dependencies]
 resvg = "0.49"
