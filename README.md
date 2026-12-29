@@ -157,6 +157,27 @@ rcstalk --demo [--dark] [--no-taskbar] [--shots <folder>]
 
 ## Changelog
 
+### 0.1.38 (2026-12-29)
+
+**Added**
+
+- Settings: "Check now" looks for a new version right away, even if the daily check is off.
+
+**Fixed**
+
+- When the Google sign-in cannot be renewed (no network, for instance), RCSTalk now keeps trying every 15 minutes, and
+  after sleep, instead of asking you to sign in once and for all.
+- Files waiting to be sent and the message you were replying to are kept when you leave a conversation. A file is now
+  sent as a reply when you had started one.
+- "Search the web" gives back everything you had copied: image, files, formatting, and not only text.
+- One-time codes you copy are no longer kept in the Windows clipboard history, nor synced to your other devices.
+- Saving a file over another one no longer damages the old one if the disk is full or unplugged.
+- "New conversation": a late answer from the phone no longer replaces what you are doing.
+- A conversation marked as read becomes unread again if the phone refuses.
+- Unpairing from the phone also deletes the Google sign-in kept on this PC.
+- "Open in a separate window" reopens the window you had just closed, instead of the main window.
+- The monochrome icon follows the taskbar when it changes between light and dark.
+
 ### 0.1.37 (2026-12-29)
 
 **Fixed**

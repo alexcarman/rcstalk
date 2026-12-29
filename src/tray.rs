@@ -19,7 +19,8 @@ pub const MENU_CONV: &str = "conv:";
 
 pub struct Tray {
     icon: TrayIcon,
-    look: (bool, bool),
+    /// Monochrome, pastille, barre des tâches claire (si monochrome).
+    look: (bool, bool, bool),
     entries: Vec<(String, String)>,
     /// Nouvelle version annoncée dans le menu.
     update: Option<String>,
@@ -98,7 +99,7 @@ impl Tray {
             .ok()?;
         let mut t = Tray {
             icon,
-            look: (monochrome, dot),
+            look: (monochrome, dot, monochrome && crate::win::taskbar_light()),
             entries: Vec::new(),
             update: None,
             dnd: None,
@@ -110,8 +111,10 @@ impl Tray {
 
     /// Change l'icône si l'aspect a changé. `note` : seconde ligne de l'info-bulle.
     pub fn set_look(&mut self, monochrome: bool, dot: bool, unread: usize, note: Option<&str>) {
-        if self.look != (monochrome, dot) {
-            self.look = (monochrome, dot);
+        // L'icône monochrome dépend aussi de la couleur de la barre des tâches.
+        let look = (monochrome, dot, monochrome && crate::win::taskbar_light());
+        if self.look != look {
+            self.look = look;
             let _ = self.icon.set_icon(Some(draw(monochrome, dot)));
         }
         let mut tip = match unread {

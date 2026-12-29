@@ -17,7 +17,8 @@ the new version from GitHub; nothing is downloaded until you click it. GitHub's
 [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement)
 applies.
 
-If you click a link in a message, it opens in your default browser.
+If you click a link in a message, it opens in your default browser. If you select text in a message and
+choose "Search the web", that text is sent to Google Search in your browser.
 
 From v0.1.35, RCSTalk looks for appointments in received messages, on your PC only. If you click "Add to
 calendar", it opens Google Calendar in your browser with the appointment and the full text of that message,

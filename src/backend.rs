@@ -95,7 +95,8 @@ pub enum Cmd {
     /// Contacts du téléphone, pour « Nouvelle conversation ».
     LoadContacts,
     /// Trouver ou créer la conversation avec ce numéro.
-    NewConversation(String),
+    /// Numéro de la demande, rendu avec la réponse, et numéro de téléphone.
+    NewConversation(u64, String),
     /// Dissocier ce téléphone et oublier la session.
     Unpair,
     /// Vignette d'une image reçue, à la taille d'affichage × `scale` (pixels réels). `key` :
@@ -339,7 +340,9 @@ fn load_identity() -> Option<login::Identity> {
 fn save_identity(id: &login::Identity) {
     let _ = std::fs::create_dir_all(data_dir());
     if let Ok(json) = serde_json::to_string_pretty(id) {
-        let _ = std::fs::write(identity_path(), json);
+        // Comme la session : jamais à moitié écrit.
+        let tmp = identity_path().with_extension("json.tmp");
+        let _ = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, identity_path()));
     }
 }
 
@@ -509,6 +512,16 @@ async fn wait_retry(rx: &mut UnboundedReceiver<Cmd>, delay: Option<std::time::Du
                 Some(Cmd::DeleteMessage { conv_id, .. }) => {
                     ui::post(move |s| s.chat_error(&conv_id, crate::i18n::tr("Not connected to the phone.")));
                 }
+                // L'interface oublie qu'elle l'a demandé, et le redemandera.
+                Some(Cmd::MarkRead { conv_id, msg_id }) => {
+                    ui::post(move |s| s.mark_read_failed(&conv_id, &msg_id));
+                }
+                Some(Cmd::LoadContacts) => {
+                    ui::post(|s| s.contacts_failed(crate::i18n::tr("Not connected to the phone.")));
+                }
+                Some(Cmd::NewConversation(request, _)) => {
+                    ui::post(move |s| s.conversation_failed(request, crate::i18n::tr("Not connected to the phone.")));
+                }
                 Some(Cmd::LoadOlder { conv_id, cursor }) => {
                     ui::post(move |s| {
                         s.older_loaded(&conv_id, Vec::new(), Some(cursor), Some(crate::i18n::tr("Not connected to the phone.")))
@@ -571,8 +584,58 @@ fn adopt_login(login: login::Login, config: &mut Config) {
 /// demande de se connecter : Wi-Fi pas encore revenu, veille au milieu de l'essai…
 const RENEW_DELAYS: [u64; 5] = [5, 15, 30, 60, 120];
 /// Après ces essais, la connexion est proposée ; une sortie de veille (ou ce délai) relance
-/// quand même un essai.
-const RENEW_LATER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// quand même la série : le réseau peut revenir sans que le PC ait dormi.
+const RENEW_LATER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Issue d'une série d'essais du renouvellement caché.
+enum Renewal {
+    Done,
+    Failed,
+    /// La personne veut se connecter elle-même.
+    Asked,
+    /// Oublier la session.
+    Forget,
+    /// L'interface est fermée.
+    Closed,
+}
+
+/// Renouvellement sans rien demander, essayé plusieurs fois tant que l'échec peut passer.
+/// `button` : l'écran « Se connecter » reste affiché pendant ce temps ; un clic arrête tout.
+async fn renew_series(
+    rx: &mut UnboundedReceiver<Cmd>,
+    config: &mut Config,
+    later: &mut Option<std::time::Duration>,
+    button: bool,
+) -> Renewal {
+    let mut delays = RENEW_DELAYS.iter();
+    loop {
+        let renewed = if button {
+            tokio::select! {
+                ok = renew_quietly(config, later) => ok,
+                w = wait_retry(rx, None) => return match w {
+                    None => Renewal::Closed,
+                    Some(Wait::Forget) => Renewal::Forget,
+                    Some(_) => Renewal::Asked,
+                },
+            }
+        } else {
+            renew_quietly(config, later).await
+        };
+        if renewed {
+            return Renewal::Done;
+        }
+        if later.is_none() {
+            return Renewal::Failed;
+        }
+        let Some(secs) = delays.next() else { return Renewal::Failed };
+        match wait_retry(rx, Some(std::time::Duration::from_secs(*secs))).await {
+            None => return Renewal::Closed,
+            Some(Wait::Forget) => return Renewal::Forget,
+            Some(Wait::Asked) if button => return Renewal::Asked,
+            Some(_) => {}
+        }
+    }
+}
 
 /// Cookies refusés pour la `attempt`-ième fois de suite. 1 : renouvellement sans rien
 /// demander, essayé plusieurs fois, sinon reconnexion au compte. 2 : reconnexion, d'un profil vidé. 3 : nouvelle
@@ -587,33 +650,28 @@ async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, held: &mut Held, config:
     // Un renouvellement caché peut encore réussir plus tard.
     let mut later = None;
     if attempt == 1 {
-        let mut delays = RENEW_DELAYS.iter();
-        loop {
-            if renew_quietly(config, &mut later).await {
+        match renew_series(rx, config, &mut later, false).await {
+            Renewal::Done => return true,
+            Renewal::Closed => return false,
+            Renewal::Forget => {
+                forget_all().await;
                 return true;
             }
-            if later.is_none() {
-                break;
-            }
-            let Some(secs) = delays.next() else { break };
-            match wait_retry(rx, Some(std::time::Duration::from_secs(*secs))).await {
-                None => return false,
-                Some(Wait::Forget) => {
-                    forget_all().await;
-                    return true;
-                }
-                Some(_) => {}
-            }
+            Renewal::Failed | Renewal::Asked => {}
         }
     } else {
         let _ = tokio::task::spawn_blocking(login::forget_profile).await;
     }
     let mut error = String::new();
+    // Après une série d'essais cachés, l'écran est resté là ; la fenêtre ne se rouvre pas.
+    let mut again = false;
     loop {
         // La personne doit se reconnecter : cela peut durer, ses messages n'attendent plus.
         held.give_up();
-        let text = std::mem::take(&mut error);
-        ui::post(move |s| s.show_state("signin", &text));
+        if !std::mem::take(&mut again) {
+            let text = std::mem::take(&mut error);
+            ui::post(move |s| s.show_state("signin", &text));
+        }
         match wait_retry(rx, later).await {
             None => return false,
             Some(Wait::Forget) => {
@@ -621,11 +679,19 @@ async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, held: &mut Held, config:
                 return true;
             }
             Some(Wait::Auto) => {
-                ui::post(|s| s.show_state("connecting", crate::i18n::tr("Renewing the Google sign-in…")));
-                if renew_quietly(config, &mut later).await {
-                    return true;
+                match renew_series(rx, config, &mut later, true).await {
+                    Renewal::Done => return true,
+                    Renewal::Closed => return false,
+                    Renewal::Forget => {
+                        forget_all().await;
+                        return true;
+                    }
+                    Renewal::Failed => {
+                        again = true;
+                        continue;
+                    }
+                    Renewal::Asked => {}
                 }
-                continue;
             }
             Some(Wait::Asked) => {}
         }
@@ -692,6 +758,8 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
                     Ok(s) => {
                         save_session(&s);
                         log_session("paired");
+                        // Les refus de l'ancienne association ne comptent plus.
+                        refusals = 0;
                         s
                     }
                     Err(msg) => {
@@ -724,7 +792,9 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
                         return;
                     }
                 } else {
-                    forget_session();
+                    // Dissocié depuis le téléphone : le compte Google de la fenêtre de connexion
+                    // est oublié aussi, comme avec « Dissocier ».
+                    forget_all().await;
                 }
                 continue;
             }
@@ -786,7 +856,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
                         log_session(&format!("session ended: {reason:?}"));
                         renew = cookies_refused(&reason);
                         if !renew {
-                            forget_session();
+                            forget_all().await;
                         }
                         logged_out = true;
                         break;
@@ -1302,18 +1372,18 @@ fn handle_cmd(client: &Client, queues: &Queues, cmd: Cmd) {
                 }
             });
         }
-        Cmd::NewConversation(number) => {
+        Cmd::NewConversation(request, number) => {
             tokio::spawn(async move {
                 match c.get_or_create_conversation(&[number.as_str()], None).await {
                     Ok(GetOrCreateOutcome::Conversation(conv)) => {
-                        post_gen(session, move |s| s.conversation_opened(*conv))
+                        post_gen(session, move |s| s.conversation_opened(request, *conv))
                     }
-                    Ok(GetOrCreateOutcome::NeedsRcsGroupConfirmation) => post_gen(session, |s| {
-                        s.conversation_failed(crate::i18n::tr("The phone wants to create a group: not supported."))
+                    Ok(GetOrCreateOutcome::NeedsRcsGroupConfirmation) => post_gen(session, move |s| {
+                        s.conversation_failed(request, crate::i18n::tr("The phone wants to create a group: not supported."))
                     }),
                     Err(e) => {
                         let msg = crate::i18n::trf("Could not open the conversation: {}", &[&e]);
-                        post_gen(session, move |s| s.conversation_failed(&msg));
+                        post_gen(session, move |s| s.conversation_failed(request, &msg));
                     }
                 }
             });
@@ -1464,12 +1534,35 @@ async fn save_media(c: &Client, m: &Media, parent: isize, conv_id: &str) -> Resu
     ui::post(move |s| s.chat_info(&id, crate::i18n::tr("Downloading…")));
     let result = async {
         let bytes = download(c, m).await?;
-        tokio::fs::write(&path, bytes).await.map_err(|e| e.to_string())
+        replace_file(path, bytes).await.map_err(|e| e.to_string())
     }
     .await;
     let id = conv_id.to_string();
     ui::post(move |s| s.chat_info(&id, ""));
     result
+}
+
+/// Suffixe unique d'un fichier temporaire.
+fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    format!("{at}-{n}")
+}
+
+/// Écrit à côté puis renomme : si l'écriture échoue (disque plein, clé retirée…), le fichier que
+/// la personne remplace reste entier.
+async fn replace_file(path: PathBuf, bytes: Vec<u8>) -> std::io::Result<()> {
+    // Un nom que rien d'autre n'utilise : ni un téléchargement, ni un autre enregistrement.
+    let tmp = path.with_file_name(format!("rcstalk-{}.part", unique()));
+    let res = match tokio::fs::write(&tmp, bytes).await {
+        Ok(()) => tokio::fs::rename(&tmp, &path).await,
+        e => e,
+    };
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    res
 }
 
 /// Boîte « Ouvrir » (`None` : annulée).

@@ -259,7 +259,12 @@ pub fn run_window(renew: bool) -> ! {
                                 let identity = identity.lock().ok().and_then(|g| g.clone());
                                 finish(&mut webview, Ok(Login { cookies, identity, botguard: None }));
                             }
-                            3
+                            // Messages s'affiche : Google ne demande pas de se connecter. Les
+                            // cookies peuvent encore arriver ; sinon, l'essai sera refait.
+                            if started_at.elapsed() < RENEW_MAX {
+                                return;
+                            }
+                            EXIT_NOT_LOADED
                         }
                     };
                     finish(&mut webview, Err(code));
