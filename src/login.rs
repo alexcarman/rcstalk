@@ -79,6 +79,15 @@ fn renew_step(loaded: Option<Duration>, host: Option<&str>, started: Duration) -
     }
 }
 
+/// Connexion terminée : la page Messages est affichée et chargée. Les cookies seuls ne le disent
+/// pas : le profil garde ceux d'avant, périmés, pendant que Google demande le mot de passe.
+/// `known` : profil déjà connecté un jour. Messages peut alors s'afficher un instant avant de
+/// renvoyer elle-même vers la connexion : elle doit rester en place un peu.
+fn login_done(loaded: Option<Duration>, host: Option<&str>, known: bool) -> bool {
+    let settle = if known { Duration::from_secs(4) } else { Duration::ZERO };
+    loaded.is_some_and(|t| t >= settle) && host == Some("messages.google.com")
+}
+
 /// On part de la page Messages : c'est elle qui envoie vers la connexion Google et qui,
 /// au retour, pose le cookie OSID dont l'association a besoin.
 const START: &str = "https://messages.google.com/web/";
@@ -247,14 +256,18 @@ pub fn run_window(renew: bool) -> ! {
         });
     let botguard: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let bg_slot = botguard.clone();
-    // Fin du chargement de la page affichée, et site qu'elle dit être (renouvellement).
+    // Fin du chargement de la page affichée, et site qu'elle dit être.
     let loaded: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let loaded_slot = loaded.clone();
     let host: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let host_slot = host.clone();
+    // Compte déjà connecté un jour dans ce profil : on passe par la page de connexion, qui ne
+    // renvoie vers Messages qu'avec des cookies valables. Ouverte directement, Messages pourrait
+    // s'afficher un instant avec les cookies périmés.
+    let known = profile_dir().is_some_and(|d| d.exists());
     let mut context = wry::WebContext::new(profile_dir());
     let builder = WebViewBuilder::new_with_web_context(&mut context)
-        .with_url(if renew { RENEW_START } else { START })
+        .with_url(if renew || known { RENEW_START } else { START })
         .with_on_page_load_handler(move |event, _| {
             if let Ok(mut g) = loaded_slot.lock() {
                 *g = matches!(event, wry::PageLoadEvent::Finished).then(Instant::now);
@@ -372,15 +385,15 @@ pub fn run_window(renew: bool) -> ! {
                 }
             });
         }
+        let slot = host.clone();
+        let _ = view.evaluate_script_with_callback("location.hostname", move |r| {
+            if let Ok(mut g) = slot.lock() {
+                *g = serde_json::from_str::<String>(&r).ok();
+            }
+        });
+        let since_loaded = loaded.lock().ok().and_then(|g| *g).map(|at| at.elapsed());
+        let shown = host.lock().ok().and_then(|g| g.clone());
         if renew {
-            let slot = host.clone();
-            let _ = view.evaluate_script_with_callback("location.hostname", move |r| {
-                if let Ok(mut g) = slot.lock() {
-                    *g = serde_json::from_str::<String>(&r).ok();
-                }
-            });
-            let since_loaded = loaded.lock().ok().and_then(|g| *g).map(|at| at.elapsed());
-            let shown = host.lock().ok().and_then(|g| g.clone());
             let code = match renew_step(since_loaded, shown.as_deref(), started_at.elapsed()) {
                 RenewStep::Wait => return,
                 RenewStep::NotLoaded => EXIT_NOT_LOADED,
@@ -392,13 +405,22 @@ pub fn run_window(renew: bool) -> ! {
                         let identity = identity.lock().ok().and_then(|g| g.clone());
                         finish(&mut webview, Ok(Login { cookies, identity, botguard: None }));
                     }
-                    3
+                    // Messages s'affiche : Google ne demande pas de se connecter. Les
+                    // cookies peuvent encore arriver ; sinon, l'essai sera refait.
+                    if started_at.elapsed() < RENEW_MAX {
+                        return;
+                    }
+                    EXIT_NOT_LOADED
                 }
             };
             finish(&mut webview, Err(code));
         }
-        // 1. Attendre la connexion (cookies, dont OSID).
+        // 1. Attendre la connexion (page Messages affichée, et cookies, dont OSID).
         if cookies_ready.is_none() {
+            if !login_done(since_loaded, shown.as_deref(), known) {
+                first_seen = None;
+                return;
+            }
             let Some(map) = read_cookies(view).filter(|m| m.contains_key("SAPISID")) else { return };
             let since = *first_seen.get_or_insert_with(Instant::now);
             if !(map.contains_key("OSID") || since.elapsed() > OSID_GRACE) {
@@ -504,6 +526,18 @@ pub async fn google_login() -> Result<Login, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connexion_terminee() {
+        let s = Duration::from_secs;
+        // Mot de passe demandé alors que le profil garde d'anciens cookies : on attend.
+        assert!(!login_done(Some(s(60)), Some("accounts.google.com"), true));
+        assert!(!login_done(None, Some("messages.google.com"), false));
+        assert!(!login_done(Some(s(5)), None, true));
+        assert!(!login_done(Some(s(1)), Some("messages.google.com"), true));
+        assert!(login_done(Some(s(4)), Some("messages.google.com"), true));
+        assert!(login_done(Some(s(0)), Some("messages.google.com"), false));
+    }
 
     #[test]
     fn etapes_du_renouvellement() {

@@ -158,3 +158,11 @@ the specification is silent or ambiguous, the choice made is listed here.
 59. **Active role** (§7): alert 1 (another browser took over) makes the client passive: no ping, catch-up or
     activation, even after a reconnection, until `Client::activate`. Alert 2 ends it. Alerts are not
     deduplicated, since the same one always has the same bytes.
+
+## Local changes (RCSTalk 0.1.37)
+
+- HTTP 401 on a call or an acknowledgement ends the session (`LoggedOut(CredentialsRejected)`), after the replies already
+  awaited (10 s at most). This replaces the "stream opening only" rule of note 13.
+- Every request has a time limit (60 s; more for uploads), the opening of the stream included.
+- A failed activation is retried while the stream is open, by one task per stream.
+- An unreadable update is acknowledged and reported (`Event::Unreadable`); an unreadable reply is an error.

@@ -69,6 +69,22 @@ pub async fn watch() {
     }
 }
 
+/// « Vérifier maintenant » (Paramètres), même si la vérification quotidienne est coupée.
+pub fn check_now() {
+    std::thread::spawn(|| {
+        // Démonstration : pas de réseau, rien de plus récent.
+        let found = if settings::demo() {
+            Some(current())
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            rt.ok().and_then(|rt| rt.block_on(latest()))
+        };
+        let test = std::env::var_os("RCSTALK_TEST_UPDATE").is_some();
+        let newer = found.map(|v| (test || is_newer(v, current())).then(|| text(v)));
+        ui::post(move |s| s.update_checked(newer));
+    });
+}
+
 /// Page d'une version. L'adresse est refaite ici, jamais reprise de la réponse de GitHub.
 pub fn page(version: &str) -> Option<String> {
     parse(version).map(|v| format!("{RELEASES}/tag/v{}", text(v)))

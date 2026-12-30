@@ -26,6 +26,9 @@ pub enum Error {
     /// pair again.
     #[error("session no longer valid: pair again ({0})")]
     SessionGone(String),
+    /// A server did not answer the HTTP request in time.
+    #[error("the server did not respond in time")]
+    ServerTimeout,
     /// The phone did not answer in time. The relay accepted the call, so the phone may
     /// still carry it out later.
     #[error("the phone did not respond in time")]
@@ -71,7 +74,7 @@ impl Error {
     /// Whether retrying later may help (network errors, 5xx).
     pub fn is_transient(&self) -> bool {
         match self {
-            Error::Network(_) | Error::Timeout => true,
+            Error::Network(_) | Error::Timeout | Error::ServerTimeout => true,
             Error::Server { status, .. } => *status >= 500,
             _ => false,
         }

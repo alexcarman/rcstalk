@@ -251,7 +251,196 @@ pub fn size_label(bytes: i64) -> String {
     format!("{s} {unit}")
 }
 
-/// Copie un texte (code à usage unique) dans le presse-papiers.
+/// Copie un code à usage unique : ni l'historique de Windows (Win+V), ni sa synchronisation entre
+/// appareils ne le gardent.
+#[cfg(windows)]
+pub fn copy_code(code: &str) {
+    use arboard::SetExtWindows;
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set().exclude_from_history().exclude_from_cloud().text(code.to_string());
+    }
+}
+
+/// Copie un code à usage unique : les gestionnaires d'historique (KDE compris) le laissent de
+/// côté, comme un mot de passe (indice KDE sur la sélection).
+#[cfg(not(windows))]
+pub fn copy_code(code: &str) {
+    use arboard::SetExtLinux;
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set().exclude_from_history().text(code.to_string());
+    }
+}
+
+/// Le texte copié n'est qu'un code (« 482913 », « G-482 913 »), et non un message ou un lien.
+pub fn only_a_code(text: &str) -> bool {
+    text.chars().count() <= 12
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ' ')
+        // (Neuf chiffres et plus : un numéro de téléphone.)
+        && (3..=8).contains(&text.chars().filter(char::is_ascii_digit).count())
+}
+
+/// Contenu du presse-papiers mis de côté : chaque format avec ses octets, dans l'ordre. Mise en
+/// forme, « couper » de l'Explorateur et exclusions de l'historique (mots de passe) sont des
+/// formats comme les autres : tout revient tel quel.
+#[cfg(windows)]
+pub struct Kept(Vec<(u32, Vec<u8>)>);
+
+/// Contenu du presse-papiers mis de côté : son texte et son image, s'ils s'y trouvent.
+#[cfg(not(windows))]
+pub struct Kept {
+    text: Option<String>,
+    image: Option<(usize, usize, Vec<u8>)>,
+}
+
+/// Au-delà, on ne met pas de côté.
+#[cfg(windows)]
+const KEPT_MAX: usize = 256 << 20;
+
+/// Presse-papiers ouvert, refermé à la fin. Une autre application peut le tenir un instant.
+#[cfg(windows)]
+struct OpenedClipboard;
+
+#[cfg(windows)]
+impl OpenedClipboard {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::DataExchange::OpenClipboard;
+        for _ in 0..10 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return Some(Self);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OpenedClipboard {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::DataExchange::CloseClipboard() };
+    }
+}
+
+/// Formats dont le contenu n'est pas un bloc de mémoire (images GDI, palettes, formats privés).
+/// Windows refait lui-même l'image à partir de `CF_DIB`.
+#[cfg(windows)]
+fn not_memory(format: u32) -> bool {
+    // CF_BITMAP, CF_METAFILEPICT, CF_PALETTE, CF_ENHMETAFILE, puis CF_OWNERDISPLAY…CF_GDIOBJLAST.
+    matches!(format, 2 | 3 | 9 | 14 | 0x80..=0x8E | 0x200..=0x3FF)
+}
+
+/// Numéro d'un format désigné par son nom.
+#[cfg(windows)]
+fn named_format(name: &str) -> u32 {
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY : chaîne terminée par un zéro, valable pendant l'appel.
+    unsafe { windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(name.as_ptr()) }
+}
+
+/// Met de côté ce que contient le presse-papiers. `None` : illisible pour l'instant, trop gros,
+/// ou rien que l'on saurait remettre.
+#[cfg(windows)]
+pub fn keep_clipboard() -> Option<Kept> {
+    use windows_sys::Win32::System::DataExchange::{EnumClipboardFormats, GetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    // Propres à l'application d'où vient la copie : périmés dès qu'elle est remplacée.
+    let stale = ["DataObject", "Ole Private Data"].map(named_format);
+    // « Pas dans l'historique, ni dans le nuage » : leur seule présence, ou un zéro, le dit.
+    let private = [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "CanIncludeInClipboardHistory",
+        "CanUploadToCloudClipboard",
+    ]
+    .map(named_format);
+    let _open = OpenedClipboard::new()?;
+    let (mut kept, mut total, mut skipped, mut format) = (Vec::new(), 0, false, 0);
+    loop {
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
+        if not_memory(format) || stale.contains(&format) {
+            skipped = true;
+            continue;
+        }
+        // SAFETY : hors des formats écartés, c'est un bloc de mémoire globale, qui reste valable
+        // tant que le presse-papiers est ouvert ; il est lu dans les limites de sa taille.
+        unsafe {
+            let data = GetClipboardData(format);
+            let size = if data.is_null() { 0 } else { GlobalSize(data) };
+            let from = if size == 0 { std::ptr::null_mut() } else { GlobalLock(data) };
+            if from.is_null() {
+                // Posé vide par certains gestionnaires de mots de passe.
+                if private.contains(&format) {
+                    kept.push((format, vec![0; 4]));
+                }
+                skipped = true;
+                continue;
+            }
+            total += size;
+            if total <= KEPT_MAX {
+                kept.push((format, std::slice::from_raw_parts(from as *const u8, size).to_vec()));
+            }
+            GlobalUnlock(data);
+        }
+        if total > KEPT_MAX {
+            return None;
+        }
+    }
+    (!kept.is_empty() || !skipped).then_some(Kept(kept))
+}
+
+/// Met de côté ce que contient le presse-papiers : son texte et son image. `None` : illisible
+/// pour l'instant, ou vide.
+#[cfg(not(windows))]
+pub fn keep_clipboard() -> Option<Kept> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    let text = cb.get_text().ok();
+    let image = cb.get_image().ok().map(|i| (i.width, i.height, i.bytes.into_owned()));
+    (text.is_some() || image.is_some()).then(|| Kept { text, image })
+}
+
+/// Remet dans le presse-papiers ce qui avait été mis de côté.
+#[cfg(windows)]
+pub fn restore_clipboard(kept: Kept) {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    let Some(_open) = OpenedClipboard::new() else { return };
+    // SAFETY : chaque bloc est alloué à la taille copiée ; Windows en devient propriétaire si
+    // `SetClipboardData` réussit, sinon il est libéré ici.
+    unsafe {
+        EmptyClipboard();
+        for (format, bytes) in kept.0 {
+            let data = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if data.is_null() {
+                continue;
+            }
+            let to = GlobalLock(data);
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, bytes.len());
+                GlobalUnlock(data);
+            }
+            if to.is_null() || SetClipboardData(format, data).is_null() {
+                GlobalFree(data);
+            }
+        }
+    }
+}
+
+/// Remet dans le presse-papiers ce qui avait été mis de côté.
+#[cfg(not(windows))]
+pub fn restore_clipboard(kept: Kept) {
+    let Ok(mut cb) = arboard::Clipboard::new() else { return };
+    if let Some(text) = kept.text {
+        let _ = cb.set_text(text);
+    }
+    if let Some((w, h, rgba)) = kept.image {
+        let _ = cb.set_image(arboard::ImageData { width: w, height: h, bytes: rgba.into() });
+    }
+}
+
+/// Copie un texte dans le presse-papiers.
 pub fn copy_text(text: &str) {
     if let Ok(mut cb) = arboard::Clipboard::new() {
         let _ = cb.set_text(text.to_string());
@@ -538,6 +727,59 @@ pub fn web_url(link: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mise de côté puis remise : le texte, sa mise en forme et l'exclusion de l'historique
+    /// reviennent à l'octet près. (Sans presse-papiers disponible, rien à vérifier.)
+    #[test]
+    #[cfg(windows)]
+    fn presse_papiers_remis() {
+        use arboard::SetExtWindows;
+        let Some(before) = keep_clipboard() else { return };
+        let Ok(mut cb) = arboard::Clipboard::new() else { return };
+        if cb.set().exclude_from_history().html("<b>gras</b>", Some("gras")).is_err() {
+            return;
+        }
+        drop(cb);
+        let first = keep_clipboard().expect("lisible").0;
+        assert!(first.len() >= 3, "texte, HTML et exclusion : {}", first.len());
+        assert!(clear_clipboard());
+        restore_clipboard(Kept(first.clone()));
+        assert_eq!(clipboard_text().as_deref(), Some("gras"));
+        let again = keep_clipboard().expect("lisible").0;
+        for f in &first {
+            assert!(again.contains(f), "format {} perdu", f.0);
+        }
+        restore_clipboard(before);
+    }
+
+    /// Mise de côté puis remise : le texte revient tel quel. (Sans presse-papiers disponible,
+    /// rien à vérifier.)
+    #[test]
+    #[cfg(not(windows))]
+    fn presse_papiers_remis_texte() {
+        let Some(before) = keep_clipboard() else { return };
+        let Ok(mut cb) = arboard::Clipboard::new() else { return };
+        if cb.set_text("gras".to_string()).is_err() {
+            return;
+        }
+        drop(cb);
+        assert_eq!(clipboard_text().as_deref(), Some("gras"));
+        let kept = keep_clipboard().expect("lisible");
+        assert!(clear_clipboard());
+        restore_clipboard(kept);
+        assert_eq!(clipboard_text().as_deref(), Some("gras"));
+        restore_clipboard(before);
+    }
+
+    #[test]
+    fn codes_copies() {
+        for t in ["482913", "G-482 913", "376", "AB12CD3"] {
+            assert!(only_a_code(t), "{t}");
+        }
+        for t in ["", "OK", "12", "https://ex.fr/123", "Rendez-vous 1234", "06 12 34 56 78", "0612345678"] {
+            assert!(!only_a_code(t), "{t}");
+        }
+    }
 
     #[test]
     fn fichiers_deposes() {

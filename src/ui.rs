@@ -234,6 +234,14 @@ enum Pending {
     Files(Vec<PathBuf>),
 }
 
+/// Ce qui attendait dans une conversation dont la vue se ferme, avec son brouillon : fichiers à
+/// confirmer et message auquel on répondait (identifiant, auteur, texte).
+#[derive(Default)]
+struct Aside {
+    pending: Option<Pending>,
+    reply: Option<(slint::SharedString, slint::SharedString, slint::SharedString)>,
+}
+
 /// Où s'affiche une conversation ouverte.
 enum View {
     /// Dans sa propre fenêtre.
@@ -493,6 +501,9 @@ impl Chat {
             }
             None => Default::default(),
         };
+        self.set_reply_to(main, id, author, text);
+    }
+    fn set_reply_to(&self, main: &MainWindow, id: slint::SharedString, author: slint::SharedString, text: slint::SharedString) {
         match &self.view {
             View::Window(w) => {
                 w.set_reply_author(author);
@@ -512,6 +523,24 @@ impl Chat {
             View::Main => main.get_chat_reply_id(),
         };
         (!id.is_empty()).then(|| id.to_string())
+    }
+    fn reply(&self, main: &MainWindow) -> Option<(slint::SharedString, slint::SharedString, slint::SharedString)> {
+        let (id, author, text) = match &self.view {
+            View::Window(w) => (w.get_reply_id(), w.get_reply_author(), w.get_reply_text()),
+            View::Main => (main.get_chat_reply_id(), main.get_chat_reply_author(), main.get_chat_reply_text()),
+        };
+        (!id.is_empty()).then_some((id, author, text))
+    }
+    /// Montre les fichiers à confirmer.
+    fn show_pending(&self, main: &MainWindow) {
+        let view = self.pending.as_ref().map(|p| match p {
+            Pending::Image(i) => (
+                Some(media::preview(i.width, i.height, &i.rgba)),
+                crate::i18n::trf("Pasted image · {} × {}", &[&i.width, &i.height]),
+            ),
+            Pending::Files(f) => (None, media::files_label(f)),
+        });
+        self.set_pending_view(main, view);
     }
     /// Rend le champ actif.
     fn focus_input(&self, main: &MainWindow) {
@@ -558,9 +587,11 @@ impl Chat {
                 });
             }
             View::Main => {
-                let weak = main.as_weak();
+                let (weak, id) = (main.as_weak(), self.conv.id.clone());
                 slint::Timer::single_shot(Duration::from_millis(40), move || {
-                    if let Some(m) = weak.upgrade() {
+                    if let Some(m) = weak.upgrade()
+                        && still_inline(&id)
+                    {
                         m.set_chat_older_tick(m.get_chat_older_tick().wrapping_add(1));
                     }
                 });
@@ -656,6 +687,18 @@ pub struct State {
     /// Messages envoyés d'ici que le téléphone n'a pas encore renvoyés, ou pas partis. Ils
     /// survivent à la fermeture de leur conversation.
     outbox: Vec<Outgoing>,
+    /// Ce qui accompagne le brouillon des conversations fermées.
+    aside: HashMap<String, Aside>,
+    /// Demande de « Nouvelle conversation » dont la personne attend la réponse, et numéro de la
+    /// dernière demande.
+    opening: Option<u64>,
+    last_opening: u64,
+    /// Conversations montrées lues avant que le téléphone le confirme (message demandé).
+    read_ahead: HashMap<String, String>,
+    /// Échecs d'envoi que leur alerte n'a pas encore dits (voir `tell_unsent`).
+    unsent: Vec<(Conversation, String)>,
+    /// Celui que dit l'alerte à l'écran : remplacée par une autre, elle reviendra.
+    alert_unsent: Option<(Conversation, String)>,
     /// Ce qui ne va pas dans la connexion (vide : rien), montré en bas de la liste et de chaque
     /// fenêtre de conversation.
     link: String,
@@ -705,6 +748,8 @@ pub struct State {
     /// Version plus récente publiée sur GitHub.
     update: Option<String>,
     update_step: UpdateStep,
+    /// « Vérifier maintenant » : "", "checking", "current" ou "failed".
+    update_check: &'static str,
     /// Conversations épinglées ouvertes à la fermeture précédente : rouvertes dès que la
     /// liste les connaît.
     reopen: Vec<String>,
@@ -851,9 +896,9 @@ pub fn init(main: &MainWindow, cmd: UnboundedSender<Cmd>, settings: Settings, up
         let conv = with(|s| s.inline.clone()).flatten();
         media_open_link(conv, l.as_str());
     });
-    main.on_copy_code(|c| media::copy_text(c.as_str()));
+    main.on_copy_code(|c| copy(c.as_str()));
     main.on_copy_list_code(|id, c| {
-        media::copy_text(c.as_str());
+        media::copy_code(c.as_str());
         // Après le clic : la liste est redessinée, et l'état n'est jamais emprunté deux fois.
         slint::Timer::single_shot(Duration::ZERO, move || {
             with(|s| s.list_code_copied(&id));
@@ -974,6 +1019,12 @@ pub fn init(main: &MainWindow, cmd: UnboundedSender<Cmd>, settings: Settings, up
     prefs.on_unpair(|| {
         with(|s| s.unpair());
     });
+    prefs.on_check_now(|| {
+        with(|s| s.check_updates_now());
+    });
+    prefs.on_install_update(|| {
+        with(|s| s.update_clicked());
+    });
     main.window().on_close_requested(|| {
         with(|s| s.main_close_requested()).unwrap_or(slint::CloseRequestResponse::HideWindow)
     });
@@ -1038,6 +1089,12 @@ pub fn init(main: &MainWindow, cmd: UnboundedSender<Cmd>, settings: Settings, up
             typing: HashMap::new(),
             chats: HashMap::new(),
             outbox: Vec::new(),
+            aside: HashMap::new(),
+            opening: None,
+            last_opening: 0,
+            read_ahead: HashMap::new(),
+            unsent: Vec::new(),
+            alert_unsent: None,
             link: String::new(),
             footer: String::new(),
             ask: None,
@@ -1066,6 +1123,7 @@ pub fn init(main: &MainWindow, cmd: UnboundedSender<Cmd>, settings: Settings, up
             last_foreground: 0,
             update: None,
             update_step: UpdateStep::Offered,
+            update_check: "",
             reopen,
             list_codes: HashMap::new(),
             code_timer: slint::Timer::default(),
@@ -1319,10 +1377,15 @@ impl State {
         }
         self.chats.clear();
         self.outbox.clear();
+        self.unsent.clear();
+        self.alert_unsent = None;
         self.tidy_answered(false);
         self.hide_note();
         self.inline = None;
         self.drafts.clear();
+        self.aside.clear();
+        self.opening = None;
+        self.read_ahead.clear();
         // Les conversations du nouveau téléphone n'ont pas les mêmes identifiants.
         self.reopen.clear();
         self.list_codes.clear();
@@ -1405,7 +1468,10 @@ impl State {
         for c in v {
             match self.convs.iter_mut().find(|x| x.id == c.id) {
                 Some(x) if live.contains(&c.id) && x.last_activity.as_micros() >= c.last_activity.as_micros() => {}
-                Some(x) => *x = c,
+                Some(x) => {
+                    self.read_ahead.remove(&c.id);
+                    *x = c;
+                }
                 // Rangée depuis la demande de cette page : elle n'est plus dans la liste.
                 None if live.contains(&c.id) => {}
                 None => self.convs.push(c),
@@ -1437,6 +1503,7 @@ impl State {
 
     pub fn upsert_conversation(&mut self, c: Conversation) {
         self.live.insert(c.id.clone());
+        self.read_ahead.remove(&c.id);
         self.convs.retain(|x| x.id != c.id);
         if let Some(chat) = self.chats.get_mut(&c.id) {
             chat.set_name(&self.main, &c.name);
@@ -1521,37 +1588,67 @@ impl State {
             && !self.settings.conversations_in_windows
             && !self.settings.pinned_chats.contains_key(id)
         {
-            let draft = w.get_draft().to_string();
             let conv = chat.conv.clone();
-            if !draft.is_empty() {
-                self.drafts.insert(id.to_string(), draft);
-            }
-            self.chats.remove(id);
+            self.put_aside(id);
             self.open_inline(conv);
             return;
         }
-        if let Some(chat) = self.chats.get(id) {
-            match &chat.view {
-                View::Window(w) => {
-                    if w.window().is_minimized() {
-                        w.window().set_minimized(false);
-                    }
-                    show_window(w);
-                    win::bring_to_front(w.window());
-                    chat.release_timer.stop();
-                }
-                View::Main => {
-                    self.main.set_view("chat".into());
-                    self.show_main();
-                }
-            }
-            self.pinned_shown(id, true);
+        if self.raise_chat(id) {
             return;
         }
         let Some(conv) = self.convs.iter().find(|c| c.id == id).cloned() else {
             return;
         };
         self.open_conv(conv);
+    }
+
+    /// Remet à l'écran une conversation déjà ouverte, là où elle est. Faux : elle ne l'est pas.
+    fn raise_chat(&mut self, id: &str) -> bool {
+        let Some(chat) = self.chats.get(id) else { return false };
+        match &chat.view {
+            View::Window(w) => {
+                if w.window().is_minimized() {
+                    w.window().set_minimized(false);
+                }
+                show_window(w);
+                win::bring_to_front(w.window());
+                chat.release_timer.stop();
+            }
+            View::Main => {
+                self.main.set_view("chat".into());
+                self.show_main();
+            }
+        }
+        self.pinned_shown(id, true);
+        true
+    }
+
+    /// Une vue se ferme : ce qui y attendait est gardé pour la suivante.
+    fn put_aside(&mut self, id: &str) {
+        let Some(chat) = self.chats.remove(id) else { return };
+        let draft = chat.draft(&self.main);
+        if !draft.is_empty() {
+            self.drafts.insert(id.to_string(), draft);
+        }
+        let aside = Aside { reply: chat.reply(&self.main), pending: chat.pending };
+        if aside.reply.is_some() || aside.pending.is_some() {
+            self.aside.insert(id.to_string(), aside);
+        }
+    }
+
+    /// Remet dans la vue qui vient de s'ouvrir ce qui attendait dans la précédente (le brouillon y
+    /// est déjà).
+    fn take_back(&mut self, id: &str) {
+        let Some(aside) = self.aside.remove(id) else { return };
+        let Some(chat) = self.chats.get_mut(id) else { return };
+        if chat.conv.read_only {
+            return;
+        }
+        if let Some((msg, author, text)) = aside.reply {
+            chat.set_reply_to(&self.main, msg, author, text);
+        }
+        chat.pending = aside.pending;
+        chat.show_pending(&self.main);
     }
 
     fn open_conv(&mut self, conv: Conversation) {
@@ -1572,7 +1669,8 @@ impl State {
             if pin {
                 w.set_pinned(true);
             }
-            self.open_chat(id);
+            // (Pas `open_chat` : fermée depuis peu, elle reviendrait dans la fenêtre principale.)
+            self.raise_chat(id);
             return;
         }
         let conv = self
@@ -1698,7 +1796,7 @@ impl State {
         });
         let conv_id = conv.id.clone();
         w.on_open_link(move |l| media_open_link(Some(conv_id.clone()), l.as_str()));
-        w.on_copy_code(|c| media::copy_text(c.as_str()));
+        w.on_copy_code(|c| copy(c.as_str()));
         w.on_forward(forward_later);
         w.on_web_search(web_search);
         let conv_id = conv.id.clone();
@@ -1798,6 +1896,7 @@ impl State {
         win::bring_to_front(w.window());
         let id = conv.id.clone();
         self.chats.insert(id.clone(), Chat::new(View::Window(w), conv, model));
+        self.take_back(&id);
         self.pinned_shown(&id, true);
         self.fill_from_cache(&id);
         self.show_outbox(&id);
@@ -1833,6 +1932,7 @@ impl State {
         m.set_chat_search_status("".into());
         m.set_chat_search_can_older(false);
         self.chats.insert(id.clone(), Chat::new(View::Main, conv, model));
+        self.take_back(&id);
         self.show_main();
         self.fill_from_cache(&id);
         self.show_outbox(&id);
@@ -1858,21 +1958,13 @@ impl State {
         if w.window().is_visible() {
             return;
         }
-        let draft = w.get_draft().to_string();
-        if !draft.is_empty() {
-            self.drafts.insert(conv_id.to_string(), draft);
-        }
-        self.chats.remove(conv_id);
+        self.put_aside(conv_id);
     }
 
     /// « Retour » : la conversation de la fenêtre principale laisse la place à la liste.
     fn close_inline(&mut self) {
         if let Some(id) = self.inline.take() {
-            let draft = self.main.get_chat_draft().to_string();
-            if !draft.is_empty() {
-                self.drafts.insert(id.clone(), draft);
-            }
-            self.chats.remove(&id);
+            self.put_aside(&id);
             self.main.set_chat_messages(ModelRc::default());
         }
         self.main.set_view("list".into());
@@ -2030,6 +2122,7 @@ impl State {
             let _ = w.hide();
         }
         self.drafts.remove(id);
+        self.aside.remove(id);
         self.outbox.retain(|o| o.conv.id != id);
         self.msg_cache.remove(id);
         self.cache_order.retain(|x| x != id);
@@ -2251,30 +2344,71 @@ impl State {
         if self.read_sent.get(conv_id).is_some_and(|m| m == msg_id) {
             self.read_sent.remove(conv_id);
         }
+        // Montrée lue un peu vite (sauf si le téléphone a donné son état depuis).
+        if self.read_ahead.get(conv_id).is_some_and(|m| m == msg_id) {
+            self.read_ahead.remove(conv_id);
+            if let Some(c) = self.convs.iter_mut().find(|c| c.id == conv_id) {
+                c.unread = true;
+                self.refresh_list();
+            }
+        }
     }
 
-    /// Message pas parti : sa bulle le dit, avec « Réessayer » et « Modifier ». La conversation
-    /// se montre si elle était fermée. `refused` : refusé pour de bon, et non sans réponse.
+    /// Message pas parti : sa bulle le dit, avec « Réessayer » et « Modifier ». Si la personne ne
+    /// l'a pas sous les yeux, une alerte la prévient ; aucune fenêtre ne s'ouvre ni ne change de
+    /// conversation d'office : la suite de sa frappe partirait à quelqu'un d'autre. `refused` :
+    /// refusé pour de bon, et non sans réponse.
     pub fn send_failed(&mut self, tmp_id: &str, error: &str, refused: bool) {
         // (Absent : le message est finalement arrivé.)
         let Some(o) = self.outbox.iter_mut().find(|o| o.tmp_id == tmp_id) else { return };
         o.failed = Some(error.to_string());
         o.refused = refused;
         let conv = o.conv.clone();
-        let id = conv.id.clone();
-        if self.chats.contains_key(&id) {
-            self.show_outbox(&id);
-        } else {
-            self.open_conv(conv);
+        self.show_outbox(&conv.id);
+        if let Some(chat) = self.chats.get(&conv.id) {
+            follow_later(chat, &self.main);
+            if chat.looked_at(&self.main) {
+                return;
+            }
         }
-        let Some(chat) = self.chats.get(&id) else {
-            self.set_footer(error);
+        // (Une note « Annuler » en cours garde sa place.)
+        if self.undo.is_none() {
+            self.show_note(&crate::i18n::trf("Message to {} not sent", &[&conv.name]), None);
+        }
+        match self.chats.get(&conv.id).map(|c| &c.view) {
+            Some(View::Window(w)) if w.window().is_visible() => win::flash(w.window()),
+            _ if self.main.window().is_visible() => win::flash(self.main.window()),
+            _ => {}
+        }
+        self.unsent.retain(|(c, _)| c.id != conv.id);
+        self.unsent.push((conv, error.to_string()));
+        self.tell_unsent();
+    }
+
+    /// Alerte du plus ancien échec d'envoi pas encore dit, si aucune autre n'est à l'écran (sinon à
+    /// sa fermeture). Même en « Ne pas déranger » : c'est la suite d'un geste de la personne.
+    /// Cliquer l'alerte ouvre la conversation, où attend la bulle.
+    fn tell_unsent(&mut self) {
+        if self.alert.as_ref().is_some_and(|a| a.window().is_visible()) {
             return;
-        };
-        follow_later(chat, &self.main);
-        match &chat.view {
-            View::Window(w) => show_window(w),
-            View::Main => self.show_main(),
+        }
+        while !self.unsent.is_empty() {
+            let (conv, error) = self.unsent.remove(0);
+            // Réessayé, modifié, arrivé ou vu entre-temps.
+            if !self.outbox.iter().any(|o| o.conv.id == conv.id && o.failed.is_some())
+                || self.chats.get(&conv.id).is_some_and(|c| c.looked_at(&self.main))
+            {
+                continue;
+            }
+            let id = Some(conv.id.clone());
+            if self.settings.hide_notification_content {
+                self.show_alert(id, "RCSTalk", crate::i18n::tr("Message not sent"), false, "");
+            } else {
+                let title = crate::i18n::trf("Message to {} not sent", &[&conv.name]);
+                self.show_alert(id, &title, &error, false, "");
+            }
+            self.alert_unsent = Some((conv, error));
+            return;
         }
     }
 
@@ -2476,6 +2610,7 @@ impl State {
                 continue;
             }
             c.unread = false;
+            self.read_ahead.insert(c.id.clone(), last.clone());
             self.read_sent.insert(c.id.clone(), last.clone());
             let _ = self.cmd.send(Cmd::MarkRead { conv_id: c.id.clone(), msg_id: last });
         }
@@ -2548,6 +2683,9 @@ impl State {
             page.msgs.retain(|x| x.id != msg_id);
         }
         self.forget_alert(conv_id, msg_id);
+        if let Some(a) = self.aside.get_mut(conv_id) {
+            a.reply.take_if(|r| r.0 == msg_id);
+        }
         let Some(chat) = self.chats.get_mut(conv_id) else { return };
         if chat.reply_id(&self.main).as_deref() == Some(msg_id) {
             chat.set_reply(&self.main, None);
@@ -2763,11 +2901,9 @@ impl State {
         let Some((width, height, rgba)) = media::clipboard_image() else { return false };
         let Some(chat) = self.chats.get_mut(conv_id) else { return false };
         // Rien ne part tout de suite : un Ctrl+V de trop enverrait une capture d'écran.
-        let preview = media::preview(width, height, &rgba);
         chat.pending = Some(Pending::Image(Arc::new(Pasted { width, height, rgba })));
         chat.set_error(&self.main, "");
-        let label = crate::i18n::trf("Pasted image · {} × {}", &[&width, &height]);
-        chat.set_pending_view(&self.main, Some((Some(preview), label)));
+        chat.show_pending(&self.main);
         true
     }
 
@@ -2807,8 +2943,8 @@ impl State {
         if !files.contains(&path) {
             files.push(path);
         }
-        chat.set_pending_view(&self.main, Some((None, media::files_label(&files))));
         chat.pending = Some(Pending::Files(files));
+        chat.show_pending(&self.main);
     }
 
     /// Texte de recherche changé : les résultats sont marqués, le plus récent est montré.
@@ -2991,12 +3127,15 @@ impl State {
         let Some(pending) = chat.pending.take() else { return };
         chat.set_pending_view(&self.main, None);
         chat.set_error(&self.main, "");
+        // La réponse en cours part avec le premier fichier.
+        let mut reply_to = chat.reply_id(&self.main);
+        chat.set_reply(&self.main, None);
         let conv = chat.conv.clone();
         match pending {
-            Pending::Image(i) => self.send_file(conv, Source::Pasted(i), None),
+            Pending::Image(i) => self.send_file(conv, Source::Pasted(i), reply_to),
             Pending::Files(paths) => {
                 for p in paths {
-                    self.send_file(conv.clone(), Source::Path(p), None);
+                    self.send_file(conv.clone(), Source::Path(p), reply_to.take());
                 }
             }
         }
@@ -3089,6 +3228,7 @@ impl State {
     // ------------------------------------------------------------ nouvelle conversation
 
     fn open_new(&mut self) {
+        self.opening = None;
         self.main.set_new_query("".into());
         self.main.set_view("new".into());
         if !self.contacts_done && !self.contacts_requested && self.connected {
@@ -3180,26 +3320,34 @@ impl State {
     }
 
     fn start_conversation(&mut self, number: &str) {
+        self.opening = None;
         if !self.connected {
             self.main
                 .set_new_status(crate::i18n::tr("Not connected to the phone.").into());
             return;
         }
         self.main.set_new_status(crate::i18n::tr("Opening the conversation…").into());
-        let _ = self.cmd.send(Cmd::NewConversation(number.to_string()));
+        self.last_opening += 1;
+        self.opening = Some(self.last_opening);
+        let _ = self.cmd.send(Cmd::NewConversation(self.last_opening, number.to_string()));
     }
 
     /// Conversation trouvée ou créée par le téléphone.
-    pub fn conversation_opened(&mut self, conv: Conversation) {
-        self.main.set_new_status("".into());
-        self.contact_model.set_vec(Vec::new());
-        self.main.set_view("list".into());
+    pub fn conversation_opened(&mut self, request: u64, conv: Conversation) {
         let id = conv.id.clone();
         if !conv.is_deleted() {
             self.convs.retain(|x| x.id != conv.id);
             self.convs.push(conv.clone());
             self.refresh_list();
         }
+        // Abandonnée, ou une autre demandée depuis : elle est dans la liste, sans prendre la place
+        // de ce que fait la personne.
+        if !self.still_opening(request) {
+            return;
+        }
+        self.main.set_new_status("".into());
+        self.contact_model.set_vec(Vec::new());
+        self.main.set_view("list".into());
         let text = self.take_forward();
         if self.chats.contains_key(&id) {
             self.open_chat(&id);
@@ -3209,8 +3357,19 @@ impl State {
         self.forward_into(&id, text);
     }
 
-    pub fn conversation_failed(&mut self, error: &str) {
-        self.main.set_new_status(error.into());
+    pub fn conversation_failed(&mut self, request: u64, error: &str) {
+        if self.still_opening(request) {
+            self.main.set_new_status(error.into());
+        }
+    }
+
+    /// La personne attend-elle encore la réponse à cette demande ? (Une seule fois.)
+    fn still_opening(&mut self, request: u64) -> bool {
+        let wanted = self.opening == Some(request);
+        if wanted {
+            self.opening = None;
+        }
+        wanted && self.main.get_view() == "new" && self.main.get_state() == "ready"
     }
 
     // ------------------------------------------------------------ alerte
@@ -3264,8 +3423,15 @@ impl State {
 
     fn show_alert(&mut self, conv_id: Option<String>, name: &str, text: &str, can_reply: bool, code: &str) {
         if let Some(a) = &self.alert {
-            if a.window().is_visible() && self.alert_conv != conv_id && !a.get_draft().is_empty() {
+            // Réponse commencée, ou sur le point de l'être (champ cliqué, encore vide) : si l'alerte
+            // changeait de conversation, la réponse partirait à quelqu'un d'autre.
+            let answering = !a.get_draft().is_empty() || win::is_foreground(a.window());
+            if a.window().is_visible() && self.alert_conv != conv_id && answering {
                 return;
+            }
+            // Un échec d'envoi remplacé avant d'avoir été lu : redit ensuite.
+            if let Some(u) = self.alert_unsent.take() {
+                self.unsent.insert(0, u);
             }
         }
         if self.alert.is_none() {
@@ -3283,13 +3449,14 @@ impl State {
                 with(|s| s.alert_reply(t.trim()));
             });
             a.on_copy_code(|c| {
-                media::copy_text(c.as_str());
+                media::copy_code(c.as_str());
                 with(|s| s.alert_code_copied());
             });
             self.alert = Some(a);
         }
         let Some(a) = self.alert.as_ref().map(|a| a.clone_strong()) else { return };
-        if self.alert_conv != conv_id {
+        // Sans champ de réponse, un texte resté là ne se verrait plus, et bloquerait la suite.
+        if self.alert_conv != conv_id || !can_reply {
             a.set_draft("".into());
         }
         a.set_name(name.into());
@@ -3336,7 +3503,8 @@ impl State {
         slint::Timer::single_shot(Duration::from_millis(700), move || {
             with(|s| {
                 // Une autre alerte a pu arriver entre-temps : celle-là reste.
-                if s.alert_msg.as_deref() == Some(msg_id.as_str()) {
+                let writing = s.alert.as_ref().is_some_and(|a| !a.get_draft().is_empty());
+                if s.alert_msg.as_deref() == Some(msg_id.as_str()) && !writing {
                     s.hide_alert();
                 }
             });
@@ -3362,8 +3530,9 @@ impl State {
         }
         self.read_sent.insert(conv_id.to_string(), msg_id.to_string());
         let _ = self.cmd.send(Cmd::MarkRead { conv_id: conv_id.to_string(), msg_id: msg_id.to_string() });
-        if let Some(c) = self.convs.iter_mut().find(|c| c.id == conv_id) {
+        if let Some(c) = self.convs.iter_mut().find(|c| c.id == conv_id && c.unread) {
             c.unread = false;
+            self.read_ahead.insert(conv_id.to_string(), msg_id.to_string());
         }
         self.refresh_list();
     }
@@ -3371,8 +3540,14 @@ impl State {
     fn hide_alert(&mut self) {
         if let Some(a) = &self.alert {
             let _ = a.hide();
+            // Sinon il reviendrait avec la prochaine alerte de la même conversation.
+            a.set_draft("".into());
         }
+        self.alert_unsent = None;
         self.alert_timer.stop();
+        if !self.unsent.is_empty() {
+            post(|s| s.tell_unsent());
+        }
     }
 
     /// L'alerte se ferme au bout de `delay`, sauf si la souris est dessus, une réponse
@@ -3392,10 +3567,21 @@ impl State {
 
     fn alert_open(&mut self) {
         let conv = self.alert_conv.clone();
+        // Réponse commencée : elle suit dans la conversation.
+        let draft = self.alert.as_ref().map(|a| a.get_draft().to_string()).filter(|t| !t.trim().is_empty());
         self.hide_alert();
         match conv {
             Some(id) if self.chats.contains_key(&id) || self.convs.iter().any(|c| c.id == id) => {
-                self.open_chat(&id)
+                self.open_chat(&id);
+                if draft.is_some() {
+                    self.forward_into(&id, draft);
+                }
+            }
+            // Absente de la liste (archivée entre-temps…), avec un message pas parti.
+            Some(id) if self.outbox.iter().any(|o| o.conv.id == id) => {
+                if let Some(c) = self.outbox.iter().find(|o| o.conv.id == id).map(|o| o.conv.clone()) {
+                    self.open_conv(c);
+                }
             }
             _ => self.show_main(),
         }
@@ -3575,6 +3761,10 @@ impl State {
             self.main_fg_at = Some(Instant::now());
         }
         self.last_foreground = hwnd;
+        // La barre des tâches a pu changer de couleur (Paramètres de Windows).
+        if self.settings.monochrome_icon {
+            self.refresh_tray(false);
+        }
         self.mark_read_looked_at();
     }
 
@@ -3621,8 +3811,63 @@ impl State {
         let installing = matches!(self.update_step, UpdateStep::Downloading(_) | UpdateStep::Ready);
         if self.settings.check_updates && !installing {
             self.update = Some(version.to_string());
+            self.update_check = "";
             self.update_step = UpdateStep::Offered;
             self.show_update();
+        }
+    }
+
+    /// « Vérifier maintenant » dans les Paramètres.
+    fn check_updates_now(&mut self) {
+        if self.update_check != "checking" {
+            self.update_check = "checking";
+            self.fill_update();
+            updates::check_now();
+        }
+    }
+
+    /// Réponse à « Vérifier maintenant ». `None` : GitHub n'a pas répondu ; `Some(None)` : rien de
+    /// plus récent. Demandée par la personne, la version est montrée même si elle l'avait fermée.
+    pub fn update_checked(&mut self, newer: Option<Option<String>>) {
+        self.update_check = match newer {
+            // Trouvée entre-temps par la vérification quotidienne.
+            None | Some(None) if self.update.is_some() => "",
+            None => "failed",
+            Some(None) => "current",
+            Some(Some(v)) => {
+                let installing = matches!(self.update_step, UpdateStep::Downloading(_) | UpdateStep::Ready);
+                if !installing {
+                    if self.settings.dismissed_update == v {
+                        self.settings.dismissed_update.clear();
+                        self.settings.save();
+                    }
+                    self.update = Some(v);
+                    self.update_step = UpdateStep::Offered;
+                    self.show_update();
+                }
+                ""
+            }
+        };
+        self.fill_update();
+    }
+
+    /// Mise à jour, au bas des Paramètres (vue de la fenêtre principale et fenêtre à part).
+    fn fill_update(&self) {
+        let (step, percent) = match self.update_step {
+            UpdateStep::Offered => ("offered", 0),
+            UpdateStep::Downloading(percent) => ("downloading", percent),
+            UpdateStep::Ready => ("ready", 100),
+            UpdateStep::Failed => ("failed", 0),
+        };
+        let fill = |p: Prefs| {
+            p.set_update_check(self.update_check.into());
+            p.set_update_version(self.update.as_deref().unwrap_or_default().into());
+            p.set_update_step(step.into());
+            p.set_update_percent(percent);
+        };
+        fill(self.main.global::<Prefs>());
+        if let Some(w) = &self.settings_win {
+            fill(w.global::<Prefs>());
         }
     }
 
@@ -3641,6 +3886,7 @@ impl State {
         };
         self.main.set_update_step(step.into());
         self.main.set_update_version(shown.unwrap_or_default().into());
+        self.fill_update();
         self.refresh_tray(false);
     }
 
@@ -3663,6 +3909,7 @@ impl State {
     pub fn update_progress(&mut self, percent: i32) {
         self.update_step = UpdateStep::Downloading(percent);
         self.main.set_update_percent(percent);
+        self.fill_update();
     }
 
     /// La nouvelle version est prête : elle démarre, sauf si cela coupait quelque chose. Le
@@ -3695,6 +3942,8 @@ impl State {
         backend::busy()
             || !self.outbox.is_empty()
             || self.drafts.values().any(|t| written(t))
+            // (Disparue de la liste, elle ne peut plus être rouverte.)
+            || self.convs.iter().any(|c| self.aside.get(&c.id).is_some_and(|a| a.pending.is_some()))
             || self.chats.values().any(|c| c.pending.is_some() || written(&c.draft(&self.main)))
             || self.alert.as_ref().is_some_and(|a| a.window().is_visible() && written(&a.get_draft()))
     }
@@ -3748,6 +3997,10 @@ impl State {
     /// s'ouvrent chacune dans la leur.
     fn open_settings(&mut self) {
         let paired = self.main.get_state() == "ready";
+        // La réponse d'une ancienne vérification ne vaut plus rien.
+        if self.update_check != "checking" {
+            self.update_check = "";
+        }
         if self.settings.conversations_in_windows {
             if self.settings_win.is_none() {
                 let Ok(w) = SettingsWindow::new() else { return };
@@ -3761,6 +4014,12 @@ impl State {
                 p.on_unpair(|| {
                     with(|s| s.unpair());
                 });
+                p.on_check_now(|| {
+                    with(|s| s.check_updates_now());
+                });
+                p.on_install_update(|| {
+                    with(|s| s.update_clicked());
+                });
                 self.settings_win = Some(w);
             }
             let Some(w) = &self.settings_win else { return };
@@ -3772,10 +4031,12 @@ impl State {
             self.main.set_view("settings".into());
             self.show_main();
         }
+        self.fill_update();
     }
 
     /// Un réglage a changé, dans la fenêtre à part (`in_window`) ou dans la principale.
     fn settings_changed(&mut self, in_window: bool) {
+        let checked = self.settings.check_updates;
         let (old_lang, old_theme) = (self.settings.language.clone(), self.settings.theme);
         match (&self.settings_win, in_window) {
             (Some(w), true) => read_prefs(&w.global::<Prefs>(), &mut self.settings),
@@ -3792,9 +4053,12 @@ impl State {
         }
         updates::set_enabled(self.settings.check_updates);
         // Une mise à jour déjà demandée va au bout.
-        if !self.settings.check_updates && matches!(self.update_step, UpdateStep::Offered | UpdateStep::Failed) {
+        // (Seulement quand le réglage vient d'être coupé : « Vérifier maintenant » marche sans lui.)
+        if checked && !self.settings.check_updates && matches!(self.update_step, UpdateStep::Offered | UpdateStep::Failed) {
             self.update = None;
+            self.update_check = "";
             self.main.set_update_version("".into());
+            self.fill_update();
         }
         self.settings.save();
         // L'autre affichage des réglages reste à jour.
@@ -4237,10 +4501,14 @@ fn watch_window(w: &slint::Window, conv_id: Option<String>) {
             }
             _ => return EventResult::Propagate,
         };
-        let conv_id = conv_id.clone();
+        // La conversation affichée au moment du dépôt, pas à celui, un peu plus tard, du traitement.
+        let shown = match &conv_id {
+            Some(id) => Some(Some(id.clone())),
+            None => try_with(|s| s.shown_inline()),
+        };
         slint::Timer::single_shot(Duration::ZERO, move || {
             with(|s| {
-                let Some(id) = conv_id.or_else(|| s.shown_inline()) else { return };
+                let Some(id) = shown.unwrap_or_else(|| s.shown_inline()) else { return };
                 match file {
                     Some(p) => s.file_dropped(&id, p),
                     None => s.files_over(&id, over),
@@ -4260,27 +4528,36 @@ fn forward_later(text: slint::SharedString) {
 }
 
 /// « Rechercher sur le Web » : Slint ne donne le texte sélectionné que par le presse-papiers.
-/// Appelé avant la copie (`copied` faux : le texte qui s'y trouve est gardé, puis effacé) et
-/// après (il est lu, puis l'ancien texte est remis). Presse-papiers impossible à vider : rien
-/// n'est cherché, sinon son ancien contenu, peut-être privé, partirait au moteur de recherche.
-fn web_search(copied: bool) {
+/// Appelé avant la copie (`copied` faux : ce qui s'y trouve est mis de côté, puis effacé) et après
+/// (le texte est lu, puis l'ancien contenu est remis). Faux : contenu qu'on ne saurait pas
+/// remettre, ou presse-papiers impossible à vider. Rien n'est alors copié ni cherché.
+fn web_search(copied: bool) -> bool {
     thread_local! {
-        static KEPT: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+        static KEPT: RefCell<Option<media::Kept>> = const { RefCell::new(None) };
     }
     if !copied {
-        let old = media::clipboard_text();
-        KEPT.set(media::clear_clipboard().then_some(old));
-        return;
+        let kept = media::keep_clipboard().filter(|_| media::clear_clipboard());
+        let ready = kept.is_some();
+        KEPT.set(kept);
+        return ready;
     }
-    let Some(old) = KEPT.take() else { return };
+    let Some(old) = KEPT.take() else { return false };
     let text = media::clipboard_text().unwrap_or_default();
-    if let Some(old) = old {
-        media::copy_text(&old);
-    }
+    media::restore_clipboard(old);
     if let Some(url) = media::search_url(&text) {
         with(|s| {
             let _ = s.cmd.send(Cmd::OpenUrl(url));
         });
+    }
+    true
+}
+
+/// « Copier » : un code à usage unique ne reste pas dans l'historique du presse-papiers.
+fn copy(text: &str) {
+    if media::only_a_code(text) {
+        media::copy_code(text);
+    } else {
+        media::copy_text(text);
     }
 }
 
@@ -4408,6 +4685,12 @@ fn follow_later(chat: &Chat, main: &MainWindow) {
     tick_later(chat, main, !chat.shown(main));
 }
 
+/// La fenêtre principale montre-t-elle toujours cette conversation ? Elle a pu en changer pendant
+/// le court délai d'un défilement.
+fn still_inline(id: &str) -> bool {
+    try_with(|s| s.inline.as_deref() == Some(id)).unwrap_or(false)
+}
+
 fn tick_later(chat: &Chat, main: &MainWindow, force: bool) {
     let delay = Duration::from_millis(40);
     match &chat.view {
@@ -4423,9 +4706,12 @@ fn tick_later(chat: &Chat, main: &MainWindow, force: bool) {
             });
         }
         View::Main => {
-            let weak = main.as_weak();
+            let (weak, id) = (main.as_weak(), chat.conv.id.clone());
             slint::Timer::single_shot(delay, move || {
                 let Some(m) = weak.upgrade() else { return };
+                if !still_inline(&id) {
+                    return;
+                }
                 if force {
                     m.set_chat_scroll_tick(m.get_chat_scroll_tick().wrapping_add(1));
                 } else {

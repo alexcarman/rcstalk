@@ -126,6 +126,13 @@ export global Prefs {
     in-out property <bool> check-updates;
     // Numéro de version, affiché au bas des Paramètres.
     in property <string> version;
+    // Recherche demandée par « Vérifier maintenant » : "", "checking", "current" (rien de plus
+    // récent), "failed".
+    in property <string> update-check;
+    // Version plus récente (vide : aucune), et où en est son installation : voir UpdateBar.
+    in property <string> update-version;
+    in property <string> update-step: "offered";
+    in property <int> update-percent;
     in property <bool> paired;
     in-out property <bool> confirm-unpair;
     // Rang dans les listes des Paramètres : langue (en, fr, es), thème (Windows, clair, sombre).
@@ -135,6 +142,8 @@ export global Prefs {
     in-out property <int> calendar;
     callback changed();
     callback unpair();
+    callback check-now();
+    callback install-update();
 }
 
 // Google Messages ouvert dans un autre navigateur : les messages n'arrivent plus dans RCSTalk.
@@ -1360,7 +1369,7 @@ component ChatPane inherits Rectangle {
     callback copy-image(string);
     // Recherche du texte sélectionné, que seul le presse-papiers donne à Rust : faux avant la
     // copie (il garde ce qui s'y trouve), vrai après.
-    callback web-search(bool);
+    callback web-search(bool) -> bool;
     callback forward(string);
     callback send-pending();
     callback cancel-pending();
@@ -1867,9 +1876,11 @@ component ChatPane inherits Rectangle {
                                         copy-all => { root.copy-code(m.text); }
                                         copy-link => { root.copy-code(m.link); }
                                         web-search => {
-                                            root.web-search(false);
-                                            st.copy();
-                                            root.web-search(true);
+                                            // Faux : le presse-papiers contient ce qu'on ne saurait pas remettre.
+                                            if (root.web-search(false)) {
+                                                st.copy();
+                                                root.web-search(true);
+                                            }
                                         }
                                         forward => { root.forward(m.text); }
                                         can-delete: !m.unsent;
@@ -2494,8 +2505,48 @@ component SettingsPane inherits Rectangle {
                     note: @tr("Once a day, on GitHub. Nothing is installed without a click.");
                     checked <=> Prefs.check-updates;
                 }
-                Muted {
-                    text: "RCSTalk " + Prefs.version;
+                HorizontalLayout {
+                    spacing: 12px;
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Muted {
+                            text: "RCSTalk " + Prefs.version;
+                        }
+                        if Prefs.update-version != "" || Prefs.update-check != "": Muted {
+                            text: Prefs.update-version == ""
+                                ? (Prefs.update-check == "checking" ? @tr("Checking…")
+                                    : Prefs.update-check == "failed" ? @tr("Could not check for updates. Try again later.")
+                                    : @tr("RCSTalk is up to date."))
+                                : Prefs.update-step == "downloading" ? @tr("Downloading… {}%", Prefs.update-percent)
+                                : Prefs.update-step == "ready" ? @tr("Version {} is ready", Prefs.update-version)
+                                : Prefs.update-step == "failed" ? @tr("Update failed")
+                                : @tr("Version {} is available", Prefs.update-version);
+                            wrap: word-wrap;
+                            color: (Prefs.update-version == "" && Prefs.update-check == "failed") || (Prefs.update-version != "" && Prefs.update-step == "failed")
+                                ? Theme.error : Theme.muted;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: Prefs.update-version == "" ? @tr("Check now")
+                                : Prefs.update-step == "ready" ? @tr("Restart")
+                                : Prefs.update-step == "failed" ? @tr("Download")
+                                : @tr("Update");
+                            enabled: Prefs.update-version == "" ? Prefs.update-check != "checking"
+                                : Prefs.update-step != "downloading";
+                            clicked => {
+                                if (Prefs.update-version == "") {
+                                    Prefs.check-now();
+                                } else {
+                                    Prefs.install-update();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2639,7 +2690,7 @@ export component MainWindow inherits Window {
     in property <string> forward-text;
     callback forward(string);
     callback cancel-forward();
-    callback web-search(bool);
+    callback web-search(bool) -> bool;
     callback chat-copy-image(string);
     in-out property <string> filter;
     // Nouvelle version annoncée en haut de la liste ("" : aucune).
@@ -2937,7 +2988,7 @@ export component MainWindow inherits Window {
             attach => { root.chat-attach(); }
             copy-code(c) => { root.copy-code(c); }
             copy-image(id) => { root.chat-copy-image(id); }
-            web-search(copied) => { root.web-search(copied); }
+            web-search(copied) => { return root.web-search(copied); }
             forward(t) => { root.forward(t); }
             has-pending: root.chat-has-pending;
             pending-image: root.chat-pending-image;
@@ -3113,7 +3164,7 @@ export component ChatWindow inherits Window {
     callback attach();
     callback copy-code(string);
     callback copy-image(string);
-    callback web-search(bool);
+    callback web-search(bool) -> bool;
     callback forward(string);
     callback send-pending();
     callback cancel-pending();
@@ -3168,7 +3219,7 @@ export component ChatWindow inherits Window {
             attach => { root.attach(); }
             copy-code(c) => { root.copy-code(c); }
             copy-image(id) => { root.copy-image(id); }
-            web-search(copied) => { root.web-search(copied); }
+            web-search(copied) => { return root.web-search(copied); }
             forward(t) => { root.forward(t); }
             has-pending: root.has-pending;
             pending-image: root.pending-image;

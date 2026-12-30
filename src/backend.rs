@@ -51,6 +51,15 @@ static CUT: AtomicI64 = AtomicI64::new(0);
 static SILENT: AtomicBool = AtomicBool::new(false);
 /// Liste à redemander dès que RCSTalk a la main (sortie de veille, « Utiliser ici »).
 static REFRESH: AtomicBool = AtomicBool::new(false);
+/// La liste n'a pas pu être chargée : redemandée dès que la connexion ou le téléphone revient.
+static LIST_FAILED: AtomicBool = AtomicBool::new(false);
+/// Rang du dernier chargement de la liste : un plus ancien, encore en route, s'arrête.
+static LIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Dernière relecture demandée pour une mise à jour illisible (µs Unix).
+static REREAD: AtomicI64 = AtomicI64::new(0);
+/// Pas plus d'une de ces relectures dans ce délai (µs) : une mise à jour d'un genre inconnu
+/// peut revenir souvent.
+const REREAD_MIN: i64 = 5 * 60 * 1_000_000;
 /// Coupure (µs) après laquelle la liste est redemandée : elle a pu changer entre-temps.
 const LONG_CUT: i64 = 60 * 1_000_000;
 /// Le téléphone réécrit sa base (début, µs Unix ; 0 : non). Il annonce alors comme supprimés des
@@ -86,7 +95,8 @@ pub enum Cmd {
     /// Contacts du téléphone, pour « Nouvelle conversation ».
     LoadContacts,
     /// Trouver ou créer la conversation avec ce numéro.
-    NewConversation(String),
+    /// Numéro de la demande, rendu avec la réponse, et numéro de téléphone.
+    NewConversation(u64, String),
     /// Dissocier ce téléphone et oublier la session.
     Unpair,
     /// Vignette d'une image reçue, à la taille d'affichage × `scale` (pixels réels). `key` :
@@ -178,6 +188,10 @@ fn save_session(s: &Session) {
 /// l'exécutable n'a pas de console. Ni cookie, ni jeton, ni message.
 pub fn log_session(what: &str) {
     use std::io::Write;
+    // Les essais automatiques n'écrivent pas dans le vrai journal.
+    if cfg!(test) {
+        return;
+    }
     let p = data_dir().join("session.log");
     if std::fs::metadata(&p).is_ok_and(|m| m.len() > 256 * 1024) {
         let _ = std::fs::remove_file(&p);
@@ -224,15 +238,32 @@ async fn load_conversations(c: Client) {
     let mut cursor = None;
     let mut size = FIRST;
     let generation_start = generation();
+    let seq = LIST_SEQ.fetch_add(1, SeqCst) + 1;
+    let stale = || LIST_SEQ.load(SeqCst) != seq || generation() != generation_start;
+    LIST_FAILED.store(false, SeqCst);
+    let mut retries = LIST_RETRIES.iter();
     loop {
         let page = match c.list_conversations(Folder::Inbox, size, cursor.as_ref()).await {
             Ok(p) => p,
             Err(e) => {
+                if stale() || c.is_closed() {
+                    return;
+                }
+                LIST_FAILED.store(true, SeqCst);
                 let msg = crate::i18n::trf("List unavailable: {}", &[&e]);
-                ui::post(move |s| s.set_footer(&msg));
-                return;
+                post_gen(generation_start, move |s| s.set_footer(&msg));
+                let Some(secs) = retries.next() else { return };
+                tokio::time::sleep(std::time::Duration::from_secs(*secs)).await;
+                if stale() || c.is_closed() {
+                    return;
+                }
+                continue;
             }
         };
+        if stale() {
+            return;
+        }
+        LIST_FAILED.store(false, SeqCst);
         let n = page.conversations.len();
         let fresh: Vec<Conversation> = page
             .conversations
@@ -240,9 +271,6 @@ async fn load_conversations(c: Client) {
             .filter(|x| seen.insert(x.id.clone()))
             .collect();
         let done = fresh.is_empty() || (n as i64) < size || page.next.is_none() || all.len() + fresh.len() >= MAX;
-        if generation() != generation_start {
-            return;
-        }
         all.extend(fresh.iter().cloned());
         // Dès la première page : messages des conversations les plus récentes chargés à
         // l'avance, pour qu'elles s'ouvrent sans attendre le téléphone.
@@ -250,7 +278,7 @@ async fn load_conversations(c: Client) {
             let ids: Vec<String> = fresh.iter().take(PREFETCH).map(|x| x.id.clone()).collect();
             tokio::spawn(prefetch_messages(c.clone(), ids, generation_start));
         }
-        ui::post(move |s| s.set_conversations(fresh));
+        post_gen(generation_start, move |s| s.set_conversations(fresh));
         if done {
             break;
         }
@@ -258,16 +286,16 @@ async fn load_conversations(c: Client) {
         size = PAGE;
     }
     all.truncate(MAX);
-    if generation() != generation_start {
-        return;
-    }
     save_conv_cache(&all);
     let ids: std::collections::HashSet<String> = all.into_iter().map(|c| c.id).collect();
-    ui::post(move |s| {
+    post_gen(generation_start, move |s| {
         s.conversations_complete(&ids);
         s.set_footer("");
     });
 }
+
+/// Attente (s) avant de redemander une page de la liste qui n'est pas venue.
+const LIST_RETRIES: [u64; 3] = [5, 15, 60];
 
 /// Conversations (les plus récentes) dont les messages sont chargés à l'avance.
 const PREFETCH: usize = 8;
@@ -312,7 +340,9 @@ fn load_identity() -> Option<login::Identity> {
 fn save_identity(id: &login::Identity) {
     let _ = std::fs::create_dir_all(data_dir());
     if let Ok(json) = serde_json::to_string_pretty(id) {
-        let _ = std::fs::write(identity_path(), json);
+        // Comme la session : jamais à moitié écrit.
+        let tmp = identity_path().with_extension("json.tmp");
+        let _ = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, identity_path()));
     }
 }
 
@@ -482,6 +512,16 @@ async fn wait_retry(rx: &mut UnboundedReceiver<Cmd>, delay: Option<std::time::Du
                 Some(Cmd::DeleteMessage { conv_id, .. }) => {
                     ui::post(move |s| s.chat_error(&conv_id, crate::i18n::tr("Not connected to the phone.")));
                 }
+                // L'interface oublie qu'elle l'a demandé, et le redemandera.
+                Some(Cmd::MarkRead { conv_id, msg_id }) => {
+                    ui::post(move |s| s.mark_read_failed(&conv_id, &msg_id));
+                }
+                Some(Cmd::LoadContacts) => {
+                    ui::post(|s| s.contacts_failed(crate::i18n::tr("Not connected to the phone.")));
+                }
+                Some(Cmd::NewConversation(request, _)) => {
+                    ui::post(move |s| s.conversation_failed(request, crate::i18n::tr("Not connected to the phone.")));
+                }
                 Some(Cmd::LoadOlder { conv_id, cursor }) => {
                     ui::post(move |s| {
                         s.older_loaded(&conv_id, Vec::new(), Some(cursor), Some(crate::i18n::tr("Not connected to the phone.")))
@@ -544,13 +584,63 @@ fn adopt_login(login: login::Login, config: &mut Config) {
 /// demande de se connecter : Wi-Fi pas encore revenu, veille au milieu de l'essai…
 const RENEW_DELAYS: [u64; 5] = [5, 15, 30, 60, 120];
 /// Après ces essais, la connexion est proposée ; une sortie de veille (ou ce délai) relance
-/// quand même un essai.
-const RENEW_LATER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// quand même la série : le réseau peut revenir sans que le PC ait dormi.
+const RENEW_LATER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Issue d'une série d'essais du renouvellement caché.
+enum Renewal {
+    Done,
+    Failed,
+    /// La personne veut se connecter elle-même.
+    Asked,
+    /// Oublier la session.
+    Forget,
+    /// L'interface est fermée.
+    Closed,
+}
+
+/// Renouvellement sans rien demander, essayé plusieurs fois tant que l'échec peut passer.
+/// `button` : l'écran « Se connecter » reste affiché pendant ce temps ; un clic arrête tout.
+async fn renew_series(
+    rx: &mut UnboundedReceiver<Cmd>,
+    config: &mut Config,
+    later: &mut Option<std::time::Duration>,
+    button: bool,
+) -> Renewal {
+    let mut delays = RENEW_DELAYS.iter();
+    loop {
+        let renewed = if button {
+            tokio::select! {
+                ok = renew_quietly(config, later) => ok,
+                w = wait_retry(rx, None) => return match w {
+                    None => Renewal::Closed,
+                    Some(Wait::Forget) => Renewal::Forget,
+                    Some(_) => Renewal::Asked,
+                },
+            }
+        } else {
+            renew_quietly(config, later).await
+        };
+        if renewed {
+            return Renewal::Done;
+        }
+        if later.is_none() {
+            return Renewal::Failed;
+        }
+        let Some(secs) = delays.next() else { return Renewal::Failed };
+        match wait_retry(rx, Some(std::time::Duration::from_secs(*secs))).await {
+            None => return Renewal::Closed,
+            Some(Wait::Forget) => return Renewal::Forget,
+            Some(Wait::Asked) if button => return Renewal::Asked,
+            Some(_) => {}
+        }
+    }
+}
 
 /// Cookies refusés pour la `attempt`-ième fois de suite. 1 : renouvellement sans rien
 /// demander, essayé plusieurs fois, sinon reconnexion au compte. 2 : reconnexion, d'un profil vidé. 3 : nouvelle
 /// association. Faux : l'interface est fermée.
-async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, config: &mut Config, attempt: u32) -> bool {
+async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, held: &mut Held, config: &mut Config, attempt: u32) -> bool {
     if attempt > 2 {
         log_session("sign-in still refused: pairing again");
         forget_all().await;
@@ -560,31 +650,28 @@ async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, config: &mut Config, att
     // Un renouvellement caché peut encore réussir plus tard.
     let mut later = None;
     if attempt == 1 {
-        let mut delays = RENEW_DELAYS.iter();
-        loop {
-            if renew_quietly(config, &mut later).await {
+        match renew_series(rx, config, &mut later, false).await {
+            Renewal::Done => return true,
+            Renewal::Closed => return false,
+            Renewal::Forget => {
+                forget_all().await;
                 return true;
             }
-            if later.is_none() {
-                break;
-            }
-            let Some(secs) = delays.next() else { break };
-            match wait_retry(rx, Some(std::time::Duration::from_secs(*secs))).await {
-                None => return false,
-                Some(Wait::Forget) => {
-                    forget_all().await;
-                    return true;
-                }
-                Some(_) => {}
-            }
+            Renewal::Failed | Renewal::Asked => {}
         }
     } else {
         let _ = tokio::task::spawn_blocking(login::forget_profile).await;
     }
     let mut error = String::new();
+    // Après une série d'essais cachés, l'écran est resté là ; la fenêtre ne se rouvre pas.
+    let mut again = false;
     loop {
-        let text = std::mem::take(&mut error);
-        ui::post(move |s| s.show_state("signin", &text));
+        // La personne doit se reconnecter : cela peut durer, ses messages n'attendent plus.
+        held.give_up();
+        if !std::mem::take(&mut again) {
+            let text = std::mem::take(&mut error);
+            ui::post(move |s| s.show_state("signin", &text));
+        }
         match wait_retry(rx, later).await {
             None => return false,
             Some(Wait::Forget) => {
@@ -592,11 +679,19 @@ async fn renew_sign_in(rx: &mut UnboundedReceiver<Cmd>, config: &mut Config, att
                 return true;
             }
             Some(Wait::Auto) => {
-                ui::post(|s| s.show_state("connecting", crate::i18n::tr("Renewing the Google sign-in…")));
-                if renew_quietly(config, &mut later).await {
-                    return true;
+                match renew_series(rx, config, &mut later, true).await {
+                    Renewal::Done => return true,
+                    Renewal::Closed => return false,
+                    Renewal::Forget => {
+                        forget_all().await;
+                        return true;
+                    }
+                    Renewal::Failed => {
+                        again = true;
+                        continue;
+                    }
+                    Renewal::Asked => {}
                 }
-                continue;
             }
             Some(Wait::Asked) => {}
         }
@@ -643,6 +738,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
     let mut refusals: u32 = 0;
     // Essai : cookies rendus invalides au premier tour, pour provoquer un renouvellement.
     let mut spoil = std::env::var_os("RCSTALK_TEST_COOKIES").is_some();
+    let mut held = Held::new();
     loop {
         let session = load_session().map(|mut s| {
             if std::mem::take(&mut spoil) {
@@ -653,6 +749,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
         let session = match session {
             Some(s) => s,
             None => {
+                held.give_up();
                 ui::post(|s| s.show_state("choose", ""));
                 if wait_pair(&mut rx).await.is_none() {
                     return;
@@ -661,6 +758,8 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
                     Ok(s) => {
                         save_session(&s);
                         log_session("paired");
+                        // Les refus de l'ancienne association ne comptent plus.
+                        refusals = 0;
                         s
                     }
                     Err(msg) => {
@@ -689,11 +788,13 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
                 log_session(&format!("session refused at connection: {e}"));
                 if cookies_refused(&LogoutReason::CredentialsRejected(e.to_string())) {
                     refusals += 1;
-                    if !renew_sign_in(&mut rx, &mut config, refusals).await {
+                    if !renew_sign_in(&mut rx, &mut held, &mut config, refusals).await {
                         return;
                     }
                 } else {
-                    forget_session();
+                    // Dissocié depuis le téléphone : le compte Google de la fenêtre de connexion
+                    // est oublié aussi, comme avec « Dissocier ».
+                    forget_all().await;
                 }
                 continue;
             }
@@ -725,6 +826,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
         REFRESH.store(false, SeqCst);
         SYNCING.store(0, SeqCst);
         SKIPPED.store(false, SeqCst);
+        LIST_FAILED.store(false, SeqCst);
         let connected_at = std::time::Instant::now();
         ui::post(|s| {
             s.show_state("ready", "");
@@ -732,7 +834,12 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
             s.set_footer(crate::i18n::tr("Loading conversations…"));
             s.reload_open_chats();
         });
-        let queues = Queues { texts: spawn_sender(client.clone()), files: spawn_sender(client.clone()) };
+        let waiting = held.next_connection();
+        let queues = Queues { texts: spawn_sender(client.clone(), &held), files: spawn_sender(client.clone(), &held) };
+        // Avant tout nouveau message : l'ordre est gardé.
+        for m in waiting {
+            queues.resend(m);
+        }
         {
             let c = client.clone();
             tokio::spawn(load_conversations(c));
@@ -749,13 +856,19 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
                         log_session(&format!("session ended: {reason:?}"));
                         renew = cookies_refused(&reason);
                         if !renew {
-                            forget_session();
+                            forget_all().await;
                         }
                         logged_out = true;
                         break;
                     }
                     Some(ev) => handle_event(&client, ev),
                 },
+                // (Le canal ne se ferme pas : `held` en garde l'entrée.)
+                Some(m) = held.rx.recv() => {
+                    if let Some(m) = held.sort(m) {
+                        queues.resend(m);
+                    }
+                }
                 cmd = rx.recv() => match cmd {
                     None => return,
                     Some(Cmd::Unpair) => {
@@ -780,7 +893,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>) {
         }
         if renew {
             refusals += 1;
-            if !renew_sign_in(&mut rx, &mut config, refusals).await {
+            if !renew_sign_in(&mut rx, &mut held, &mut config, refusals).await {
                 return;
             }
         } else if !logged_out {
@@ -796,6 +909,12 @@ const MESSAGES_PAGE: i64 = 50;
 
 /// Message dans une file d'envoi. `_busy` : une mise à jour attend qu'il soit parti.
 struct Outbound {
+    /// Association pour laquelle il a été écrit (voir [`GENERATION`]).
+    session: u64,
+    /// Mis en attente (voir [`Held`]), et quand. Une seule fois par message.
+    held_at: Option<std::time::SystemTime>,
+    /// Rang de la connexion qui l'a mis en attente.
+    held_by: u64,
     tmp_id: String,
     conv: Conversation,
     what: What,
@@ -803,6 +922,7 @@ struct Outbound {
     _busy: Busy,
 }
 
+#[derive(Clone)]
 enum What {
     Text(String),
     File(Source),
@@ -816,39 +936,157 @@ struct Queues {
     files: SendQueue,
 }
 
+impl Queues {
+    fn push(&self, m: Outbound) {
+        let queue = if matches!(m.what, What::File(_)) { &self.files } else { &self.texts };
+        let _ = queue.send(m);
+    }
+
+    /// Message mis en attente, une fois la connexion Google renouvelée.
+    fn resend(&self, m: Outbound) {
+        if m.expired() {
+            m.not_sent();
+        } else {
+            self.push(m);
+        }
+    }
+}
+
+/// Au-delà, un message en attente n'est plus envoyé (veille au milieu du renouvellement…) : parti
+/// bien plus tard, à l'insu de la personne, il pourrait tomber mal.
+const HELD_MAX: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+impl Outbound {
+    fn expired(&self) -> bool {
+        // Horloge du PC, qui compte la veille ; reculée entre-temps : dans le doute, trop tard.
+        self.held_at.is_some_and(|at| at.elapsed().map_or(true, |d| d > HELD_MAX))
+    }
+
+    /// Le téléphone n'en a rien su : la bulle le dit, avec « Réessayer ».
+    fn not_sent(self) {
+        post_gen(self.session, move |s| {
+            s.send_failed(&self.tmp_id, crate::i18n::tr("Not connected to the phone: message not sent."), true)
+        });
+    }
+}
+
+/// Messages refusés parce que les cookies Google ont expiré : le serveur ne les a pas pris. Leur
+/// bulle reste sur « Envoi… », et ils repartent d'eux-mêmes après le renouvellement.
+struct Held {
+    tx: SendQueue,
+    rx: UnboundedReceiver<Outbound>,
+    /// Rendus par la connexion en cours, qui va finir : pour la suivante.
+    waiting: Vec<Outbound>,
+    /// Rang de la connexion en cours.
+    current: u64,
+}
+
+impl Held {
+    fn new() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Held { tx, rx, waiting: Vec::new(), current: 0 }
+    }
+
+    /// Nouvelle connexion : ce qui attendait, dans l'ordre.
+    fn next_connection(&mut self) -> Vec<Outbound> {
+        self.current += 1;
+        let mut all = std::mem::take(&mut self.waiting);
+        while let Ok(m) = self.rx.try_recv() {
+            all.push(m);
+        }
+        all
+    }
+
+    /// Message rendu pendant une connexion. S'il vient d'elle, la renvoyer par elle échouerait
+    /// encore : il attend la suivante. D'une connexion d'avant (gros fichier), il peut partir.
+    fn sort(&mut self, m: Outbound) -> Option<Outbound> {
+        if m.held_by < self.current {
+            return Some(m);
+        }
+        self.waiting.push(m);
+        None
+    }
+
+    /// Ils n'attendent plus.
+    fn give_up(&mut self) {
+        for m in std::mem::take(&mut self.waiting) {
+            m.not_sent();
+        }
+        while let Ok(m) = self.rx.try_recv() {
+            m.not_sent();
+        }
+    }
+}
+
 /// Une seule tâche par file envoie, dans l'ordre où les messages ont été confiés.
-fn spawn_sender(client: Client) -> SendQueue {
+fn spawn_sender(client: Client, held: &Held) -> SendQueue {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Outbound>();
-    let session = generation();
+    let (held, number) = (held.tx.clone(), held.current);
     tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
-            let tmp_id = m.tmp_id;
-            let ready = match m.what {
+            // Dissocié entre-temps : rien ne part vers un autre téléphone.
+            if generation() != m.session {
+                continue;
+            }
+            // Connexion finie avant que son tour vienne : le téléphone n'en a rien su.
+            if client.is_closed() {
+                hold(&held, number, m);
+                continue;
+            }
+            let tmp_id = m.tmp_id.clone();
+            let ready = match m.what.clone() {
                 What::Text(text) => Ok(OutgoingMessage::new(&m.conv, text)),
                 What::File(source) => {
                     upload(&client, source).await.map(|f| OutgoingMessage::new(&m.conv, "").with_media(f))
                 }
             };
+            // Pareil si elle a fini pendant l'envoi du fichier, avant celui du message.
+            if generation() != m.session {
+                continue;
+            }
+            if client.is_closed() {
+                hold(&held, number, m);
+                continue;
+            }
             let failed = match ready {
                 Ok(mut msg) => {
-                    msg.reply_to = m.reply_to;
+                    msg.reply_to = m.reply_to.clone();
                     msg.tmp_id = Some(tmp_id.clone());
                     match client.send_message(msg).await {
                         Ok(o) if o.result == SendResult::Accepted => None,
                         Ok(o) => Some((refusal(o.result), true)),
+                        // Cookies expirés : le relais n'a pas pris le message, et la bibliothèque met
+                        // fin à la connexion, ce qui lance le renouvellement.
+                        Err(e) if e.is_http_status(401) => {
+                            hold(&held, number, m);
+                            continue;
+                        }
                         Err(e) => Some((crate::i18n::trf("Sending failed: {}", &[&e]), false)),
                     }
                 }
                 // Le téléphone n'en a rien su.
                 Err(e) => Some((crate::i18n::trf("Sending failed: {}", &[&e]), true)),
             };
-            post_gen(session, move |s| match failed {
+            post_gen(m.session, move |s| match failed {
                 None => s.send_accepted(&tmp_id),
                 Some((error, refused)) => s.send_failed(&tmp_id, &error, refused),
             });
         }
     });
     tx
+}
+
+/// Met un message en attente du renouvellement ; refusé une seconde fois, il est rendu à la
+/// personne.
+fn hold(held: &SendQueue, connection: u64, mut m: Outbound) {
+    if m.held_at.is_some() {
+        m.not_sent();
+        return;
+    }
+    log_session("message held until the connection is back");
+    m.held_at = Some(std::time::SystemTime::now());
+    m.held_by = connection;
+    let _ = held.send(m);
 }
 
 /// Message que le téléphone n'a pas pris : la phrase à montrer dessous.
@@ -868,6 +1106,11 @@ fn handle_event(client: &Client, ev: Event) {
         // Première connexion, ou fin d'une coupure.
         Event::Connected => {
             let since = CUT.swap(0, SeqCst);
+            // La liste a échoué pendant la coupure, même courte, ou avant la première connexion.
+            if LIST_FAILED.load(SeqCst) && !client.is_passive() && !REFRESH.load(SeqCst) {
+                refresh(client);
+                return;
+            }
             if since == 0 {
                 return;
             }
@@ -887,13 +1130,26 @@ fn handle_event(client: &Client, ev: Event) {
                 s.set_elsewhere(false);
                 s.set_link("");
             });
-            if REFRESH.swap(false, SeqCst) {
+            if REFRESH.swap(false, SeqCst) || LIST_FAILED.load(SeqCst) {
                 refresh(client);
             }
         }
         Event::PhoneResponding => {
             SILENT.store(false, SeqCst);
             ui::post(|s| s.set_link(""));
+            if LIST_FAILED.load(SeqCst) && !client.is_passive() {
+                refresh(client);
+            }
+        }
+        // Mise à jour perdue, peut-être un message : la liste et les conversations ouvertes sont
+        // relues.
+        Event::Unreadable => {
+            let now = Timestamp::now().as_micros();
+            if now - REREAD.load(SeqCst) > REREAD_MIN && !client.is_passive() {
+                REREAD.store(now, SeqCst);
+                log_session("unreadable update from the phone: reading the list again");
+                refresh(client);
+            }
         }
         Event::ConversationUpdated(c) => ui::post(move |s| s.upsert_conversation(*c)),
         Event::MessageUpserted { message, .. }
@@ -1038,10 +1294,10 @@ fn handle_cmd(client: &Client, queues: &Queues, cmd: Cmd) {
             });
         }
         Cmd::Send { tmp_id, conv, text, reply_to, busy } => {
-            let _ = queues.texts.send(Outbound { tmp_id, conv, what: What::Text(text), reply_to, _busy: busy });
+            queues.push(Outbound { session, held_at: None, held_by: 0, tmp_id, conv, what: What::Text(text), reply_to, _busy: busy });
         }
         Cmd::SendFile { tmp_id, conv, source, reply_to, busy } => {
-            let _ = queues.files.send(Outbound { tmp_id, conv: *conv, what: What::File(source), reply_to, _busy: busy });
+            queues.push(Outbound { session, held_at: None, held_by: 0, tmp_id, conv: *conv, what: What::File(source), reply_to, _busy: busy });
         }
         Cmd::LocalImage { conv_id, key, source, scale } => {
             tokio::spawn(local_image(conv_id, key, source, scale));
@@ -1116,18 +1372,18 @@ fn handle_cmd(client: &Client, queues: &Queues, cmd: Cmd) {
                 }
             });
         }
-        Cmd::NewConversation(number) => {
+        Cmd::NewConversation(request, number) => {
             tokio::spawn(async move {
                 match c.get_or_create_conversation(&[number.as_str()], None).await {
                     Ok(GetOrCreateOutcome::Conversation(conv)) => {
-                        post_gen(session, move |s| s.conversation_opened(*conv))
+                        post_gen(session, move |s| s.conversation_opened(request, *conv))
                     }
-                    Ok(GetOrCreateOutcome::NeedsRcsGroupConfirmation) => post_gen(session, |s| {
-                        s.conversation_failed(crate::i18n::tr("The phone wants to create a group: not supported."))
+                    Ok(GetOrCreateOutcome::NeedsRcsGroupConfirmation) => post_gen(session, move |s| {
+                        s.conversation_failed(request, crate::i18n::tr("The phone wants to create a group: not supported."))
                     }),
                     Err(e) => {
                         let msg = crate::i18n::trf("Could not open the conversation: {}", &[&e]);
-                        post_gen(session, move |s| s.conversation_failed(&msg));
+                        post_gen(session, move |s| s.conversation_failed(request, &msg));
                     }
                 }
             });
@@ -1278,12 +1534,35 @@ async fn save_media(c: &Client, m: &Media, parent: isize, conv_id: &str) -> Resu
     ui::post(move |s| s.chat_info(&id, crate::i18n::tr("Downloading…")));
     let result = async {
         let bytes = download(c, m).await?;
-        tokio::fs::write(&path, bytes).await.map_err(|e| e.to_string())
+        replace_file(path, bytes).await.map_err(|e| e.to_string())
     }
     .await;
     let id = conv_id.to_string();
     ui::post(move |s| s.chat_info(&id, ""));
     result
+}
+
+/// Suffixe unique d'un fichier temporaire.
+fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    format!("{at}-{n}")
+}
+
+/// Écrit à côté puis renomme : si l'écriture échoue (disque plein, clé retirée…), le fichier que
+/// la personne remplace reste entier.
+async fn replace_file(path: PathBuf, bytes: Vec<u8>) -> std::io::Result<()> {
+    // Un nom que rien d'autre n'utilise : ni un téléchargement, ni un autre enregistrement.
+    let tmp = path.with_file_name(format!("rcstalk-{}.part", unique()));
+    let res = match tokio::fs::write(&tmp, bytes).await {
+        Ok(()) => tokio::fs::rename(&tmp, &path).await,
+        e => e,
+    };
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    res
 }
 
 /// Boîte « Ouvrir » (`None` : annulée).
@@ -1346,5 +1625,55 @@ async fn local_image(conv_id: String, key: String, source: Source, scale: f32) {
     .flatten();
     if let Some(t) = thumb {
         ui::post(move |s| s.image_loaded(&conv_id, &key, t));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(id: &str) -> Outbound {
+        Outbound {
+            session: generation(),
+            held_at: None,
+            held_by: 0,
+            tmp_id: id.into(),
+            conv: Conversation::default(),
+            what: What::Text("x".into()),
+            reply_to: None,
+            _busy: Busy::start(),
+        }
+    }
+
+    /// Refusé par la connexion en cours, un message attend la suivante au lieu de repartir par
+    /// elle ; rendu en retard par une connexion d'avant, il part tout de suite.
+    #[test]
+    fn messages_en_attente() {
+        let mut held = Held::new();
+        assert!(held.next_connection().is_empty());
+        let first = held.current;
+        for id in ["a", "b"] {
+            hold(&held.tx.clone(), first, message(id));
+        }
+        let a = held.rx.try_recv().unwrap();
+        assert!(a.held_at.is_some() && held.sort(a).is_none());
+        let ids: Vec<String> = held.next_connection().into_iter().map(|m| m.tmp_id).collect();
+        assert_eq!(ids, ["a", "b"]);
+        hold(&held.tx.clone(), first, message("c"));
+        let c = held.rx.try_recv().unwrap();
+        assert_eq!(held.sort(c).map(|m| m.tmp_id).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn attente_trop_longue() {
+        let mut m = message("a");
+        assert!(!m.expired());
+        let now = std::time::SystemTime::now();
+        m.held_at = Some(now);
+        assert!(!m.expired());
+        m.held_at = Some(now - HELD_MAX - std::time::Duration::from_secs(1));
+        assert!(m.expired());
+        m.held_at = Some(now + std::time::Duration::from_secs(60));
+        assert!(m.expired(), "horloge reculée");
     }
 }

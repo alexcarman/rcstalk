@@ -2,7 +2,7 @@
 //! phone, activation, liveness and reconnection.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -77,6 +77,8 @@ pub(crate) struct Incoming {
     pub action: i32,
     pub clear: Vec<u8>,
     pub decrypted: Option<Vec<u8>>,
+    /// The reply had an encrypted part that could not be decrypted.
+    pub unreadable: bool,
 }
 
 /// TTL of a call.
@@ -130,6 +132,8 @@ struct State {
     stream_id: String,
     active_session_id: String,
     activated_stream: Option<String>,
+    /// Stream that an activation task is working on: one task per stream.
+    activating: Option<String>,
     /// Another browser holds the active role: nothing takes it back by itself
     /// (see [`Relay::take_over`]).
     passive: bool,
@@ -166,6 +170,8 @@ pub(crate) struct Relay {
     alive: Notify,
     shutdown: watch::Sender<bool>,
     pub first_list_done: AtomicBool,
+    /// A call was answered HTTP 401: the session is about to end.
+    rejected: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -191,6 +197,7 @@ impl Relay {
                 stream_id: Uuid::new_v4().to_string(),
                 active_session_id: String::new(),
                 activated_stream: None,
+                activating: None,
                 passive: false,
                 backlog_remaining: 0,
                 dedup: VecDeque::new(),
@@ -208,6 +215,7 @@ impl Relay {
             alive: Notify::new(),
             shutdown: watch::channel(false).0,
             first_list_done: AtomicBool::new(false),
+            rejected: AtomicBool::new(false),
         })
     }
 
@@ -284,6 +292,31 @@ impl Relay {
         self.shutdown();
     }
 
+    /// A call or an acknowledgement was answered HTTP 401: the cookies have expired. The open
+    /// stream goes on receiving, so nothing else would notice before it is reopened, minutes
+    /// later, and every message sent meanwhile would fail. The session ends now (the
+    /// application renews the sign-in), once the calls already accepted have their reply.
+    fn credentials_rejected(self: &Arc<Self>, e: &Error) {
+        const REPLIES: Duration = Duration::from_secs(10);
+        if self.mode != Mode::Paired
+            || !e.is_http_status(401)
+            || self.rejected.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let reason = LogoutReason::CredentialsRejected(e.to_string());
+        let me = self.clone();
+        tokio::spawn(async move {
+            let start = Instant::now();
+            while !lock(&me.pending).is_empty() && start.elapsed() < REPLIES {
+                if !me.sleep(Duration::from_millis(100)).await {
+                    return;
+                }
+            }
+            me.fatal(reason);
+        });
+    }
+
     /// Asks the stream task to reconnect with a new stream id.
     pub fn force_reconnect(&self) {
         self.reconnect.notify_one();
@@ -313,6 +346,10 @@ impl Relay {
             debug!(%stream_id, "opening event stream");
             let res = tokio::select! {
                 r = self.conn.open_stream(&stream_id) => r,
+                _ = self.reconnect.notified() => {
+                    self.new_stream_id();
+                    continue;
+                }
                 _ = self.wait_shutdown() => break,
             };
             let resp = match res {
@@ -350,7 +387,12 @@ impl Relay {
             if self.mode == Mode::Paired {
                 let needs_activation = self.st().activated_stream.as_deref() != Some(&stream_id);
                 if needs_activation {
-                    tokio::spawn(self.clone().activation_task(stream_id.clone()));
+                    if self.st().activating.as_deref() == Some(&stream_id) {
+                        debug!("activation already in progress");
+                    } else {
+                        self.st().activating = Some(stream_id.clone());
+                        tokio::spawn(self.clone().activation_task(stream_id.clone()));
+                    }
                 } else if was_down.is_some_and(|t| t.elapsed() > Duration::from_secs(60))
                     && !self.is_passive()
                 {
@@ -451,21 +493,28 @@ impl Relay {
             self.st().backlog_remaining = n;
         }
         if let Some(env) = item.envelope {
-            if !env.id.is_empty() {
-                self.queue_ack(env.id.clone());
+            let id = env.id.clone();
+            let readable = self.dispatch(env);
+            // Acknowledged even if unreadable, or the relay would send it again for ever: the
+            // application asks for the conversations and messages again instead.
+            if !id.is_empty() {
+                self.queue_ack(id);
             }
-            self.dispatch(env);
+            if !readable && self.mode == Mode::Paired {
+                self.emit(Event::Unreadable);
+            }
         }
     }
 
-    fn dispatch(self: &Arc<Self>, env: wire::IncomingEnvelope) {
+    /// False if the item held an update that could not be read.
+    fn dispatch(self: &Arc<Self>, env: wire::IncomingEnvelope) -> bool {
         match env.route {
             ROUTE_DATA => {
                 let data: wire::DataPayload = match codec::from_binary(&env.payload) {
                     Ok(d) => d,
                     Err(e) => {
                         warn!(%e, "undecodable data payload");
-                        return;
+                        return false;
                     }
                 };
                 let keys = self.conn.session().request_keys();
@@ -480,6 +529,7 @@ impl Relay {
                 } else {
                     None
                 };
+                let unreadable = !data.encrypted.is_empty() && decrypted.is_none();
                 let intermediate = self.conn.is_account()
                     && !data.clear.is_empty()
                     && data.encrypted.is_empty()
@@ -487,7 +537,7 @@ impl Relay {
                     && data.action != action::PAIRING_FINISH;
                 if intermediate && lock(&self.pending).contains_key(&data.request_id) {
                     trace!(action = data.action, "intermediate item before a reply");
-                    return;
+                    return true;
                 }
                 if !data.request_id.is_empty() && !intermediate {
                     let tx = lock(&self.pending).remove(&data.request_id);
@@ -497,8 +547,9 @@ impl Relay {
                             action: data.action,
                             clear: data.clear,
                             decrypted,
+                            unreadable,
                         });
-                        return;
+                        return true;
                     }
                 }
                 let old = {
@@ -517,13 +568,14 @@ impl Relay {
                             let _ = me.flush_acks().await;
                             me.fatal(LogoutReason::AccountLoggedOut);
                         });
-                        return;
+                        return true;
                     }
                     if self.mode == Mode::Paired {
                         self.phone_seen();
                         if let Some(p) = decrypted {
-                            self.handle_update(&p, old);
+                            return self.handle_update(&p, old);
                         }
+                        return !unreadable;
                     }
                 } else {
                     debug!(action = data.action, rid = %data.request_id, "unexpected data item");
@@ -534,7 +586,7 @@ impl Relay {
                     Ok(e) => e,
                     Err(e) => {
                         warn!(%e, "undecodable pairing event");
-                        return;
+                        return true;
                     }
                 };
                 if let Some(tx) = lock(&self.pairing_tx).as_ref() {
@@ -547,6 +599,7 @@ impl Relay {
             ROUTE_ACCOUNT_PAIRING => debug!("account pairing notice"),
             r => debug!(route = r, "item on unknown route"),
         }
+        true
     }
 
     fn phone_seen(&self) {
@@ -557,12 +610,13 @@ impl Relay {
         }
     }
 
-    fn handle_update(self: &Arc<Self>, plain: &[u8], old: bool) {
+    /// False if the update could not be decoded.
+    fn handle_update(self: &Arc<Self>, plain: &[u8], old: bool) -> bool {
         let up: wire::Update = match codec::from_binary(plain) {
             Ok(u) => u,
             Err(e) => {
                 warn!(%e, "undecodable update");
-                return;
+                return false;
             }
         };
         // Dedup on (thing id, SHA-256 of the decrypted payload).
@@ -582,7 +636,7 @@ impl Relay {
             // Alerts are the same bytes every time: a repeated one is not a duplicate.
             if up.alert.is_none() && st.dedup.contains(&key) {
                 trace!("duplicate update dropped");
-                return;
+                return true;
             }
             st.dedup.push_back(key);
             while st.dedup.len() > DEDUP_SIZE {
@@ -638,6 +692,7 @@ impl Relay {
         if let Some(a) = up.account {
             self.emit(Event::AccountChanged(a.into()));
         }
+        true
     }
 
     // ---------------------------------------------------------------- acks
@@ -652,7 +707,7 @@ impl Relay {
     }
 
     /// Sends the queued acknowledgements; on failure they are queued again.
-    pub async fn flush_acks(&self) -> Result<()> {
+    pub async fn flush_acks(self: &Arc<Self>) -> Result<()> {
         let ids = std::mem::take(&mut *lock(&self.acks));
         if ids.is_empty() {
             return Ok(());
@@ -684,6 +739,7 @@ impl Relay {
             .await;
         if let Err(e) = &res {
             warn!(%e, n = ids.len(), "acknowledgement failed; requeued");
+            self.credentials_rejected(e);
             let mut a = lock(&self.acks);
             let mut merged = ids;
             merged.append(&mut a);
@@ -799,6 +855,7 @@ impl Relay {
             .await
         {
             lock(&self.pending).remove(&rid);
+            self.credentials_rejected(&e);
             return Err(e);
         }
         let Some(rx) = rx else { return Ok(None) };
@@ -843,6 +900,7 @@ impl Relay {
             .ok_or_else(|| Error::Decode("no reply".into()))?;
         match inc.decrypted {
             Some(p) => Ok(codec::from_binary(&p)?),
+            None if inc.unreadable => Err(Error::Decode("the reply could not be decrypted".into())),
             None => Ok(Resp::default()),
         }
     }
@@ -862,6 +920,14 @@ impl Relay {
     // ---------------------------------------------------------------- activation
 
     async fn activation_task(self: Arc<Self>, stream_id: String) {
+        self.activate_stream(&stream_id).await;
+        let mut st = self.st();
+        if st.activating.as_deref() == Some(&stream_id) {
+            st.activating = None;
+        }
+    }
+
+    async fn activate_stream(self: &Arc<Self>, stream_id: &str) {
         if !self.sleep(Duration::from_secs(2)).await {
             return;
         }
@@ -875,14 +941,35 @@ impl Relay {
         if !self.sleep(Duration::from_secs(1)).await {
             return;
         }
-        if self.st().stream_id != stream_id || self.is_passive() {
-            return;
+        // Until it succeeds: the stream can stay open for long, and without activation the
+        // phone sends nothing and is not even pinged.
+        let mut delay = Duration::from_secs(5);
+        loop {
+            {
+                let st = self.st();
+                if st.stream_id != stream_id
+                    || st.passive
+                    || st.activated_stream.as_deref() == Some(stream_id)
+                {
+                    return;
+                }
+            }
+            match self.activate().await {
+                Ok(()) => break,
+                Err(e) => warn!(%e, ?delay, "activation failed; retrying"),
+            }
+            if !self.sleep(delay).await {
+                return;
+            }
+            delay = (delay * 2).min(Duration::from_secs(60));
         }
-        if let Err(e) = self.activate().await {
-            warn!(%e, "activation failed");
-            return;
+        {
+            let mut st = self.st();
+            if st.stream_id != stream_id {
+                return;
+            }
+            st.activated_stream = Some(stream_id.to_string());
         }
-        self.st().activated_stream = Some(stream_id);
         self.activated.send_replace(true);
         self.emit(Event::Active);
         self.connect_ping.notify_one();
@@ -1154,6 +1241,61 @@ mod tests {
             encrypted: keys.encrypt(&codec::to_binary(&up)),
             ..Default::default()
         }
+    }
+
+    fn http(status: u16) -> Error {
+        Error::Server { status, code: None, message: "x".into(), details: Vec::new() }
+    }
+
+    /// A 401 on a call ends the session, once, and after the calls already accepted.
+    #[tokio::test]
+    async fn expired_cookies_end_the_session() {
+        let (relay, mut rx, _) = setup(true);
+        relay.credentials_rejected(&http(403));
+        relay.credentials_rejected(&http(500));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(rx.try_recv().is_err() && !relay.is_shut());
+
+        let (tx, _reply) = oneshot::channel();
+        lock(&relay.pending).insert("sent before".into(), tx);
+        relay.credentials_rejected(&http(401));
+        relay.credentials_rejected(&http(401));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!relay.is_shut(), "a call still waits for its reply");
+        lock(&relay.pending).remove("sent before");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(relay.is_shut());
+        let Ok(Event::LoggedOut(LogoutReason::CredentialsRejected(m))) = rx.try_recv() else { panic!("no LoggedOut") };
+        assert!(m.contains("HTTP 401"), "{m}");
+        assert!(rx.try_recv().is_err(), "only once");
+    }
+
+    /// An update that cannot be decrypted is acknowledged, and reported to the application.
+    #[tokio::test]
+    async fn unreadable_update_is_reported() {
+        let (relay, mut rx, _) = setup(true);
+        let other = RequestKeys::generate();
+        relay.handle_item(&data_item("e1", &message_update(&other, "m1")));
+        assert!(matches!(rx.try_recv(), Ok(Event::Unreadable)));
+        assert_eq!(*lock(&relay.acks), vec!["e1".to_string()]);
+    }
+
+    /// A reply that cannot be decrypted is not taken for an empty success.
+    #[tokio::test]
+    async fn unreadable_reply_is_marked() {
+        let (relay, mut rx, _) = setup(true);
+        let (tx, reply) = oneshot::channel();
+        lock(&relay.pending).insert("r1".into(), tx);
+        let data = wire::DataPayload {
+            request_id: "r1".into(),
+            action: action::SEND_MESSAGE,
+            encrypted: RequestKeys::generate().encrypt(b"x"),
+            ..Default::default()
+        };
+        relay.handle_item(&data_item("e1", &data));
+        let inc = reply.await.unwrap();
+        assert!(inc.unreadable && inc.decrypted.is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

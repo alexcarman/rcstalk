@@ -150,13 +150,19 @@ impl Client {
             cursor: cursor.map(Cursor::to_wire),
         };
         let mut opts = CallOpts::normal(self.relay.conn.config.call_timeout);
-        if !self.relay.first_list_done.swap(true, Ordering::SeqCst) {
+        let first = !self.relay.first_list_done.swap(true, Ordering::SeqCst);
+        if first {
             opts.class = 16;
         }
-        let r: wire::ListConversationsResponse = self
+        let r: Result<wire::ListConversationsResponse> = self
             .relay
             .call_typed_with(action::LIST_CONVERSATIONS, Some(&req), opts)
-            .await?;
+            .await;
+        if first && r.is_err() {
+            // The next attempt is still the first list.
+            self.relay.first_list_done.store(false, Ordering::SeqCst);
+        }
+        let r = r?;
         Ok(ConversationPage {
             conversations: r.conversations.into_iter().map(Into::into).collect(),
             next: Cursor::from_wire(r.next),

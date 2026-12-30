@@ -1,11 +1,13 @@
 //! Media upload and download (spec §8).
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use reqwest::header::{HeaderName, HeaderValue};
 use uuid::Uuid;
 
 use crate::codec::{self, B64};
-use crate::conn::{Conn, HeaderSet, UPLOAD};
+use crate::conn::{Conn, HTTP_TIMEOUT, HeaderSet, UPLOAD};
 use crate::crypto::{MediaDecryptor, encrypt_media, random_bytes};
 use crate::error::{Error, Result};
 use crate::types::{Media, MediaFormat};
@@ -55,6 +57,7 @@ pub(crate) async fn upload(conn: &Conn, data: &[u8], file_name: &str, mime: &str
         .http()
         .post(UPLOAD)
         .headers(h)
+        .timeout(HTTP_TIMEOUT)
         .body(B64.encode(codec::to_binary(&start)));
     let resp = conn.send(rb, true).await?;
     let url = resp
@@ -70,7 +73,9 @@ pub(crate) async fn upload(conn: &Conn, data: &[u8], file_name: &str, mime: &str
     header(&mut h, "x-goog-upload-offset", "0")?;
     header(&mut h, "x-goog-upload-header-content-length", &len)?;
     header(&mut h, "x-goog-upload-header-content-type", mime)?;
-    let rb = conn.http().post(&url).headers(h).body(enc);
+    // Enough for a slow line (10 kB/s), but not for ever.
+    let limit = HTTP_TIMEOUT + Duration::from_secs(enc.len() as u64 / 10_000);
+    let rb = conn.http().post(&url).headers(h).timeout(limit).body(enc);
     let resp = conn.send(rb, true).await?;
     let body = resp.bytes().await?;
     let reply = parse_upload_reply(&body)?;
@@ -110,7 +115,10 @@ impl MediaDownload {
             let Some(dec) = self.dec.as_mut() else {
                 return Ok(None);
             };
-            match self.resp.chunk().await? {
+            let chunk = tokio::time::timeout(HTTP_TIMEOUT, self.resp.chunk())
+                .await
+                .map_err(|_| Error::ServerTimeout)?;
+            match chunk? {
                 Some(b) => {
                     let out = dec.update(&b)?;
                     if !out.is_empty() {
@@ -152,7 +160,10 @@ pub(crate) async fn download(conn: &Conn, media_id: &str, key: &[u8]) -> Result<
         "x-goog-download-metadata",
         &B64.encode(codec::to_binary(&meta)),
     )?;
-    let resp = conn.send(conn.http().get(UPLOAD).headers(h), true).await?;
+    let send = conn.send(conn.http().get(UPLOAD).headers(h), true);
+    let resp = tokio::time::timeout(HTTP_TIMEOUT, send)
+        .await
+        .map_err(|_| Error::ServerTimeout)??;
     Ok(MediaDownload {
         resp,
         dec: Some(MediaDecryptor::new(&key)),
@@ -165,7 +176,8 @@ pub(crate) async fn fetch_plain(conn: &Conn, url: &str, cap: usize) -> Result<Ve
         .send(
             conn.http()
                 .get(url)
-                .headers(conn.headers(HeaderSet::Media, None)),
+                .headers(conn.headers(HeaderSet::Media, None))
+                .timeout(HTTP_TIMEOUT),
             false,
         )
         .await?;

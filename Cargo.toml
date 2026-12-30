@@ -1,6 +1,6 @@
 [package]
 name = "rcstalk"
-version = "0.1.37"
+version = "0.1.39"
 edition = "2024"
 license = "AGPL-3.0-only"
 default-run = "rcstalk"
@@ -36,7 +36,7 @@ arboard = "3"
 rfd = "0.18.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Shell", "Win32_System_DataExchange", "Win32_UI_Accessibility", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Power", "Wdk_System_SystemServices"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Shell", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Accessibility", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Power", "Wdk_System_SystemServices"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 (via XWayland sous Wayland) : barre des tâches, zone de travail (voir src/win/linux.rs).
