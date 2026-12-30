@@ -11,7 +11,8 @@
 //! frais sans rien demander. « Dissocier » efface ce profil.
 //!
 //! Sous Linux la fenêtre est WebKitGTK : GDK forcé en X11 (la fenêtre tao est X11, sous
-//! XWayland) et boucle GTK pompée — wry l'exige, sinon la fenêtre ne s'ouvre pas.
+//! XWayland), webview incrusté comme widget GTK dans la vbox de tao (`build_gtk`) et boucle
+//! GTK pompée — wry l'exige, sinon la fenêtre ne s'ouvre pas.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -153,10 +154,10 @@ pub fn forget_profile() {
     tracing::warn!("profil WebView2 non effacé");
 }
 
-/// Mode renouvellement (Linux) : la fenêtre tao est créée visible — sa poignée X11, déjà
-/// empruntée par wry, n'existe que réalisée — puis démappe synchrone en X11 pour ne pas
-/// paraître à l'écran. Renvoie la connexion et l'identifiant pour que la boucle démappe
-/// de nouveau si la fenêtre revient à l'écran.
+/// Mode renouvellement (Linux) : la fenêtre tao est créée visible (réalisée), le webview y
+/// est incrusté comme widget GTK (`build_gtk`), puis on démappe synchrone sa carte X11 pour
+/// qu'elle ne paraisse pas à l'écran. Renvoie la connexion et l'identifiant pour que la
+/// boucle démappe de nouveau si la fenêtre revient à l'écran.
 #[cfg(target_os = "linux")]
 struct RenewHide {
     conn: x11rb::rust_connection::RustConnection,
@@ -226,12 +227,12 @@ pub fn run_window(renew: bool) -> ! {
         .with_inner_size(tao::dpi::LogicalSize::new(480.0, 680.0));
     #[cfg(target_os = "linux")]
     {
-        // Linux : la poignée X11 de la fenêtre n'existe qu'une fois elle réalisée — tao ne
-        // réalise pas une fenêtre cachée, et wry l'exige pour s'incruster. Le mode
-        // renouvellement la crée donc affichée, puis on la démappe synchroniquement en X11
-        // (voir [`hide_x11`] plus bas) : elle ne reste pas à l'écran — tao la mappe dans
-        // build(), d'où un bref flash au démarrage, inhérent — et la poignée reste valide
-        // (tao la croit affichée).
+        // Linux : la carte X11 de la fenêtre n'existe qu'une fois elle réalisée — tao ne
+        // réalise pas une fenêtre cachée, et le webview incrusté (`build_gtk`) a besoin d'une
+        // fenêtre réalisée pour charger. Le mode renouvellement la crée donc affichée, puis
+        // on la démappe synchroniquement en X11 (voir [`hide_x11`] plus bas) : elle ne reste
+        // pas à l'écran — tao la mappe à la création, d'où un bref flash au démarrage,
+        // inhérent — et la carte reste valide (tao la croit affichée).
         builder = builder.with_visible(true);
     }
     #[cfg(not(target_os = "linux"))]
@@ -252,7 +253,7 @@ pub fn run_window(renew: bool) -> ! {
     let host: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let host_slot = host.clone();
     let mut context = wry::WebContext::new(profile_dir());
-    let webview = WebViewBuilder::new_with_web_context(&mut context)
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(if renew { RENEW_START } else { START })
         .with_on_page_load_handler(move |event, _| {
             if let Ok(mut g) = loaded_slot.lock() {
@@ -270,7 +271,28 @@ pub fn run_window(renew: bool) -> ! {
             if let Ok(mut g) = bg_slot.lock() {
                 *g = Some(req.body().clone());
             }
+        });
+    // Linux : le webview est incrusté comme widget GTK dans la vbox par défaut de tao
+    // (`build_gtk`) : il remplit la fenêtre et suit ses redimensionnements (layout GTK).
+    // La voie `build()` créerait une fenêtre X11 enfant de 200×200 sans redimensionnement
+    // automatique — elle reste vide à l'écran (fenêtre de connexion blanche).
+    #[cfg(target_os = "linux")]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix as _;
+        use wry::WebViewBuilderExtUnix as _;
+        // tao ajoute un `gtk::Box` par défaut (`default_vbox`) : `build_gtk` le remplit
+        // (pack_start, expand+fill). Repli défensif si jamais ce box manque.
+        let res = match window.default_vbox() {
+            Some(vbox) => builder.build_gtk(vbox),
+            None => builder.build(&window),
+        };
+        res.unwrap_or_else(|e| {
+            eprintln!("WebView wry : {e}");
+            std::process::exit(2)
         })
+    };
+    #[cfg(not(target_os = "linux"))]
+    let webview = builder
         .build(&window)
         .unwrap_or_else(|e| {
             eprintln!("WebView wry : {e}");
@@ -284,7 +306,7 @@ pub fn run_window(renew: bool) -> ! {
     if renew {
         // Démappe synchrone en X11 : la fenêtre quitte l'écran tout de suite, sans passer
         // par le canal asynchrone de tao (lent : elle clignote plusieurs secondes). tao la
-        // croit affichée, la poignée X11 déjà empruntée par wry reste valide ; WebKit
+        // croit affichée, sa carte X11 reste valide ; le webview (widget GTK réalisé)
         // continue de charger hors écran.
         renew_hide = hide_x11(&window);
     }
